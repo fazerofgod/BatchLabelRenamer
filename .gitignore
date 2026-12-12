@@ -1,0 +1,17 @@
+# Secrets et données personnelles : ne jamais publier
+.env
+data/
+
+# Environnements, builds, caches
+.venv/
+.venv-*/
+build/
+build-intel/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Outils locaux
+.claude/
+.claude-handoff.md

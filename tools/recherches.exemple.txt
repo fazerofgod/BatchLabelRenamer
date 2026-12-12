@@ -1,0 +1,9 @@
+# Wishlist SoulseekQt — une recherche par ligne (UTF-8).
+# Lignes vides et lignes commençant par # ignorées. Doublons détectés sans tenir compte de la casse.
+# Modifier le texte d'une recherche existante (garde ses options) :  ancien texte => nouveau texte
+
+Daft Punk Discovery FLAC
+Aphex Twin Selected Ambient Works
+Boards of Canada Music Has the Right to Children
+Air Moon Safari
+Massive Attack Mezzanine

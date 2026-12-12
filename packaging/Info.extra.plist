@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>BatchLabelRenamer lit et renomme les dossiers et fichiers audio de votre collection.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>BatchLabelRenamer lit et renomme les dossiers et fichiers audio de votre collection.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>BatchLabelRenamer lit et renomme les dossiers et fichiers audio de votre collection.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>BatchLabelRenamer lit et renomme les fichiers audio de votre collection sur un disque externe.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>BatchLabelRenamer lit et renomme les fichiers audio de votre collection sur un volume réseau.</string>
+</dict>
+</plist>
