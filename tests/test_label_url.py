@@ -29,7 +29,8 @@ class RegisterLabel(unittest.TestCase):
             mem = SimpleNamespace(recent_labels=["https://www.discogs.com/label/1-A"], assoc_dir2url={}, assoc_url2dir={})
             url = "https://www.discogs.com/label/2-B"
             register_label(mem, url, d)
-            self.assertEqual(mem.recent_labels[0], url)
+            # « Mes labels » : ordre manuel, un nouveau label est ajouté en fin de liste (plus en tête)
+            self.assertEqual(mem.recent_labels, ["https://www.discogs.com/label/1-A", url])
             key = str(Path(d).resolve())
             self.assertEqual(mem.assoc_dir2url[key], url)
             self.assertEqual(mem.assoc_url2dir[url], key)

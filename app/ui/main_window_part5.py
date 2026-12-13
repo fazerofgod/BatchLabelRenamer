@@ -5,7 +5,7 @@ MixinActionsAndLifecycle (part5)
 - Gère les interactions du Treeview:
   * Expand/Collapse (peinture des tags et population des enfants si placeholder)
   * Clic sur les colonnes "Action" (Rename) et "ID3" (Edit)
-  * Clic sur la cover dans la colonne #0 (ouvre le dossier/le fichier dans le Finder/Explorer)
+  * Clic sur la cover dans la colonne #0 (aperçu en grand ; sans cover : dossier/fichier dans le Finder)
   * Survol de la cover (#0) pour afficher l'état "hover"
   * Resize/Select → déclenchent le reflow des overlays
 
@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Tuple
 
 import tkinter as tk
+
+from .widgets import show_image
 
 log = logging.getLogger(__name__)
 
@@ -111,7 +113,7 @@ class MixinActionsAndLifecycle:
         Gère les clics sur:
         - Colonne 'action' (#2): Rename
         - Colonne 'id3' (#3): Edit (popup tags)
-        - Colonne '#0': vignette → Finder/Explorer ; ailleurs sur un dossier → ouvrir/fermer
+        - Colonne '#0': vignette → aperçu en grand (sans cover : Finder) ; ailleurs sur un dossier → ouvrir/fermer
         """
         try:
             iid = self.tree.identify_row(event.y)
@@ -139,7 +141,13 @@ class MixinActionsAndLifecycle:
                 if el == "indicator":
                     return  # basculement natif (ttk::treeview::Press)
                 if el == "image":
-                    # Clic sur la vignette → ouvrir dans le gestionnaire de fichiers
+                    info = self.folder_items.get(iid, {}) if self.item_is_folder.get(iid, False) else {}
+                    if info.get("cover_bytes"):  # cover de release → aperçu en grand (cover Discogs : puis son original)
+                        rid = info.get("release_id") if info.get("cover_remote") else None
+                        show_image(self, info["cover_bytes"], self.tree.item(iid, "text"),
+                                   (lambda: self._release_full_image(rid)) if rid else None)
+                        return
+                    # Sinon (piste, cover pas encore chargée) → ouvrir dans le gestionnaire de fichiers
                     target = None
                     try:
                         if self.item_is_folder.get(iid, False):

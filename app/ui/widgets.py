@@ -315,7 +315,10 @@ class LabelPicker(tk.Canvas):
         self._fade("hover")
         self._paint()
         if was and 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
-            self.command(self)
+            if self.photo is not None and e.x < 8 + 1 + self.IMG:  # clic sur l'image → aperçu en grand
+                self.app._show_label_image(self.url)
+            else:
+                self.command(self)
 
     def _round_rect(self, x0, y0, x1, y1, r, fill) -> None:
         self.create_polygon([x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
@@ -326,6 +329,11 @@ class LabelPicker(tk.Canvas):
         if w < 4:
             return
         from .filters import truncate_text  # import tardif : filters importe widgets
+        lt, lm = self.app.font_title.metrics("linespace"), self.app.font_meta.metrics("linespace")
+        h = max(LabelPicker.H, lt + lm + 14)  # « Taille du texte » : la carte grandit avec les polices
+        if h != self.H:
+            self.H = h
+            self.configure(height=h)
         p, r, pr = self.app.palette, Pill.R, 1 if self._press else 0
         x0, y0, x1, y1 = pr, pr, w - 1 - pr, self.H - 1 - pr
         pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
@@ -345,9 +353,10 @@ class LabelPicker(tk.Canvas):
             self.create_text(ix + s // 2, cy, text=self.initial, fill=p.accent_text, font=self.app.font_title)
         tx, chev = ix + s + 10, 22
         room = max(0, w - tx - chev - 8)
-        self.create_text(tx, cy - 10, text=truncate_text(self.name, room, self.app.font_title.measure), anchor="w",
+        top = (self.H - lt - lm - 2) // 2 + pr
+        self.create_text(tx, top + lt // 2, text=truncate_text(self.name, room, self.app.font_title.measure), anchor="w",
                          fill=p.text, font=self.app.font_title)
-        self.create_text(tx, cy + 11, text=truncate_text(self.url or "Choisissez ou ajoutez un label", room, self.app.font_meta.measure),
+        self.create_text(tx, top + lt + 2 + lm // 2, text=truncate_text(self.url or "Choisissez ou ajoutez un label", room, self.app.font_meta.measure),
                          anchor="w", fill=p.secondary, font=self.app.font_meta)
         self.create_text(w - chev // 2 - 6, cy, text="▾", fill=p.secondary, font=self.app.font_button)
 
@@ -449,3 +458,81 @@ def install_wheel_guard(app) -> None:
         app.bind_class("Canvas", seq, make(fn, *a))
     app.bind_class("TCombobox", "<TouchpadScroll>", make(touchpad))
     app.bind_class("Canvas", "<TouchpadScroll>", make(touchpad))
+
+
+
+def show_image(app, data: bytes, title: str = "", better=None) -> None:
+    """Aperçu en grand dans la fenêtre (calque plein cadre, jamais masqué par une autre fenêtre) : clic ou Échap ferme.
+    `better()` (appelé dans un thread) peut renvoyer les octets d'une version plus grande, affichée dès son arrivée."""
+    import threading
+    from io import BytesIO
+    from PIL import Image, ImageTk
+
+    def decode(b):
+        try:
+            im = Image.open(BytesIO(b)).convert("RGBA")
+            im.thumbnail((app.winfo_screenwidth(), app.winfo_screenheight()), Image.LANCZOS)  # borne le coût des fichiers énormes
+            return im
+        except Exception:  # noqa: BLE001 - image illisible
+            return None
+
+    im = decode(data) if data else None
+    if im is None and better is None:
+        return
+    old = getattr(app, "_image_viewer", None)
+    if old is not None and old.winfo_exists():
+        old.destroy()  # remplacé : la liaison Échap est reposée plus bas
+    p = app.palette
+    ov = app._image_viewer = tk.Frame(app, background=p.content, cursor="pointinghand")
+    ov.place(x=0, y=0, relwidth=1, relheight=1)
+    ov.lift()
+    cap = tk.Label(ov, text=title, background=p.content, foreground=p.text, font=app.font_title)
+    cap.pack(side="top", pady=(16, 8))
+    hint = tk.Label(ov, text="Clic ou Échap pour fermer", background=p.content, foreground=p.secondary, font=app.font_meta)
+    hint.pack(side="bottom", pady=(8, 14))
+    pic = tk.Label(ov, text="Chargement…", background=p.content, foreground=p.secondary, font=app.font_meta, bd=0)
+    pic.pack(expand=True)
+    state = {"im": im, "size": None}
+
+    def fit(_e=None) -> None:
+        im = state["im"]
+        if im is None or not ov.winfo_exists() or ov.winfo_width() < 2:  # pas encore placé : <Configure> rappellera
+            return
+        bw = max(64, ov.winfo_width() - 64)
+        bh = max(64, ov.winfo_height() - cap.winfo_reqheight() - hint.winfo_reqheight() - 64)
+        k = min(bw / im.width, bh / im.height, max(1.0, 400 / max(im.width, im.height)))  # grandes : réduites seulement
+        size = (max(1, round(im.width * k)), max(1, round(im.height * k)))
+        if size != state["size"]:
+            state["size"] = size
+            ov.photo = ImageTk.PhotoImage(im if size == im.size else im.resize(size, Image.LANCZOS))
+            pic.configure(image=ov.photo, text="")
+
+    def close(_e=None) -> str:
+        if ov.winfo_exists():
+            ov.destroy()
+            app.unbind("<Escape>")
+        return "break"
+
+    for w in (ov, cap, hint, pic):
+        w.bind("<Button-1>", close)
+    app.bind("<Escape>", close)  # sur la fenêtre : Échap marche quel que soit le widget qui a le focus
+    ov.bind("<Configure>", fit)
+    ov.focus_set()
+    if better is not None:
+        def upgrade(b) -> None:
+            big = decode(b)
+            cur = state["im"]
+            if big is not None and ov.winfo_exists() and (cur is None or big.width * big.height > cur.width * cur.height):
+                state["im"], state["size"] = big, None
+                fit()
+
+        def work() -> None:
+            try:
+                b = better()
+            except Exception:  # noqa: BLE001 - réseau : on garde la vignette
+                b = None
+            if b:
+                app.after(0, lambda: upgrade(b))
+            elif state["im"] is None:
+                app.after(0, lambda: ov.winfo_exists() and pic.configure(text="Image indisponible"))
+        threading.Thread(target=work, daemon=True).start()

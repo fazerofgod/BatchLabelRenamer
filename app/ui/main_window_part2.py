@@ -102,6 +102,7 @@ class MixinLayoutAndStyles:
             # Mémorise les images pour éviter leur GC ; recolorées en place par _recolor_indicators
             self._img_ind_closed = ImageTk.PhotoImage(self._arrow_pil(False))
             self._img_ind_open = ImageTk.PhotoImage(self._arrow_pil(True))
+            self._img_ind_leaf = ImageTk.PhotoImage(Image.new("RGBA", (14, 14), (0, 0, 0, 0)))
 
             # Essaye d'override l'élément Treeitem.indicator
             try:
@@ -109,6 +110,7 @@ class MixinLayoutAndStyles:
                     "Treeitem.indicator",
                     "image",
                     self._img_ind_closed,
+                    ("leaf", self._img_ind_leaf),
                     ("open", self._img_ind_open),
                 )
                 log.debug("Indicator override via Treeitem.indicator réussi (thème: %s).", cur_theme)
@@ -118,12 +120,14 @@ class MixinLayoutAndStyles:
 
             # Fallback: crée un layout custom s'il est nécessaire
             try:
-                style.element_create("Youpi.Indicator", "image", self._img_ind_closed, ("open", self._img_ind_open))
+                # nom en « *Treeitem.indicator » : ttk::treeview::Press ne bascule qu'un élément ainsi nommé ; « leaf » = pistes sans chevron
+                style.element_create("Youpi.Treeitem.indicator", "image", self._img_ind_closed,
+                                     ("leaf", self._img_ind_leaf), ("open", self._img_ind_open))
                 layout = [
                     ("Treeitem.padding", {
                         "sticky": "nswe",
                         "children": [
-                            ("Youpi.Indicator", {"side": "left", "sticky": ""}),
+                            ("Youpi.Treeitem.indicator", {"side": "left", "sticky": ""}),
                             ("Treeitem.image", {"side": "left", "sticky": ""}),
                             ("Treeitem.text", {"side": "left", "sticky": "w"}),
                         ],

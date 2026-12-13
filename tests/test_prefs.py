@@ -23,7 +23,7 @@ class PrefsTests(unittest.TestCase):
         self.assertEqual(pe.pref(SimpleNamespace(), "density"), "standard")  # mem sans attribut prefs
         self.assertEqual(set(pe.DEFAULT_PREFS), {
             "startup_restore", "startup_scan", "finder_reveal", "autosearch", "label_images", "slsk_dir", "slsk_target",
-            "slsk_dash", "slsk_confirm_remove", "theme", "density"})
+            "slsk_dash", "slsk_confirm_remove", "theme", "density", "font_size"})
 
     def test_roundtrip_et_valeurs_invalides(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(pe, "MEM_PATH", Path(d) / "memory.json"):
@@ -57,7 +57,8 @@ class HiddenLabelsTests(unittest.TestCase):
         pe.restore_label(mem, U2)
         self.assertEqual((mem.hidden_labels, mem.recent_labels), ([U1], [U2]))
         pe.restore_label(mem, U1)
-        self.assertEqual((mem.hidden_labels, mem.recent_labels), ([], [U1, U2]))
+        # « Mes labels » : un label restauré est ajouté en fin de liste (plus en tête)
+        self.assertEqual((mem.hidden_labels, mem.recent_labels), ([], [U2, U1]))
 
     def test_max_50_et_oublier(self):
         mem = SimpleNamespace(recent_labels=[], hidden_labels=[])

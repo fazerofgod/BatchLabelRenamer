@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-"""Barre latérale « Récents » (Linear/Raycast) : labels déjà mémorisés (mem.recent_labels, comme le menu du sélecteur de label).
-Liste défilante (Canvas + yview, sans scrollbar), × au survol, menu contextuel, Delete/BackSpace, entrée Settings en pied."""
+"""Barre latérale « Mes labels » (Linear/Raycast) : labels gérés, dans l'ordre manuel de mem.recent_labels (le même que le menu du
+sélecteur de label). Liste défilante (Canvas + yview, sans scrollbar), image du label, « ⋯ » (menu : renommer, supprimer, ordre)
+= clic droit / Ctrl-clic, Delete/BackSpace (suppression confirmée), entrée Settings en pied."""
 
 import re
 import tkinter as tk
@@ -13,7 +14,7 @@ from .theming import (DUR, RADIUS, SIDEBAR_GAP, SIDEBAR_ROW, SIDEBAR_W, SP1, SP2
                       cancel_animation, ease_calm, make_hairline, make_label, make_surface)
 
 WIDTH, ROW_H, R, GAP = SIDEBAR_W, SIDEBAR_ROW, RADIUS, SIDEBAR_GAP
-CLOSE_W = ROW_H - SP1  # zone réservée au « × » (à droite de la ligne)
+CLOSE_W = ROW_H - SP1  # zone réservée au « ⋯ » (à droite de la ligne)
 
 
 def label_name(url: str) -> str:
@@ -57,7 +58,7 @@ class RecentSidebar:
         # En-tête : titre à gauche, nombre d'éléments à droite
         head = make_surface(inner, "Sidebar")
         head.pack(side="top", fill="x", padx=(SP3 + SP3, SP3), pady=(SP3, SP2))
-        make_label(head, "Récents", "heading", "tertiary", "bar", anchor="w").pack(side="left")
+        make_label(head, "Mes labels", "heading", "tertiary", "bar", anchor="w").pack(side="left")
         self.btn_add = Pill(head, "+", "plain", app._open_new_label, "Nouveau label (⌘N)", surface="bar", role="secondary")
         self.btn_add.pack(side="right")
         self.count = make_label(head, "", "num", "tertiary", "bar")
@@ -72,7 +73,7 @@ class RecentSidebar:
         self.box.bind("<Configure>", lambda _e: self._region())
         for w in (self.scroll, self.box):
             self._bind_wheel(w)
-        self.empty = make_label(self.box, "Aucun label récent", "meta", "tertiary", "bar", anchor="w")
+        self.empty = make_label(self.box, "Aucun label", "meta", "tertiary", "bar", anchor="w")
         try:
             app.var_label_url.trace_add("write", lambda *_: self.sync_selection())
         except Exception:
@@ -138,7 +139,7 @@ class RecentSidebar:
             cv = tk.Canvas(self.box, height=ROW_H, highlightthickness=0, bd=0, takefocus=1, cursor="pointinghand",
                            background=self.app.palette.bar)
             cv.pack(side="top", fill="x", pady=(0, GAP))
-            row = {"cv": cv, "url": url, "name": self.app._label_display_name(url), "sel": url == cur, "hov": False, "focus": False, "xhov": False}
+            row = {"cv": cv, "url": url, "name": self.app._label_display_name(url), "sel": url == cur, "hov": False, "focus": False, "xhov": False, "photo": None}
             row["fill"] = self._target(row)
             self.rows.append(row)
             self._bind_wheel(cv)
@@ -186,19 +187,33 @@ class RecentSidebar:
         if r["fill"] != p.bar or r["focus"]:
             _round_rect(cv, w, ROW_H, R, fill=r["fill"], outline=p.accent if r["focus"] else r["fill"], width=2 if r["focus"] else 1)
         font, text = self.app.font_button if r["sel"] else self.app.font_body, r["name"]
-        room = w - SP3 - CLOSE_W  # texte jamais sous le « × »
+        # image du label (carré arrondi) : taille suivant la police (20 px en standard, plafonnée par la hauteur de ligne)
+        s = max(20, min(ROW_H - 6, int(self.app.font_body.metrics("linespace")) + 4))
+        iy = (ROW_H - s) // 2
+        r["photo"] = self.app._label_photo(self.app._label_thumb_url(r["url"]), s)  # None : téléchargement en cours ou absente
+        if r["photo"] is not None:
+            cv.create_image(SP2, iy, image=r["photo"], anchor="nw")
+        else:  # placeholder : initiale sur carré arrondi (tint sur la ligne sélectionnée, déjà « selection »)
+            pts = [SP2 + 6, iy, SP2 + s - 6, iy, SP2 + s, iy, SP2 + s, iy + 6, SP2 + s, iy + s - 6, SP2 + s, iy + s, SP2 + s - 6, iy + s,
+                   SP2 + 6, iy + s, SP2, iy + s, SP2, iy + s - 6, SP2, iy + 6, SP2, iy]
+            cv.create_polygon(pts, smooth=True, fill=p.tint if r["sel"] else p.selection, outline="")
+            cv.create_text(SP2 + s // 2, ROW_H // 2, text=(r["name"][:1].upper() or "?"), fill=p.accent_text, font=self.app.font_meta)
+        tx = SP2 + s + SP2
+        room = w - tx - CLOSE_W  # texte jamais sous le « ⋯ »
         n = len(text)
         while n > 1 and font.measure(text) > room:
             n -= 1
             text = r["name"][:n] + "…"
-        cv.create_text(SP3, ROW_H // 2, text=text, anchor="w", fill=p.accent_text if r["sel"] else p.text, font=font)
-        if r["hov"] or r["focus"]:  # « × » discret, plus marqué quand le pointeur est dessus
-            cx, cy, d = w - CLOSE_W // 2 - SP1, ROW_H // 2, SP2 - 1
-            if r["xhov"]:
-                cv.create_oval(cx - d - SP1, cy - d - SP1, cx + d + SP1, cy + d + SP1, fill=p.hairline, outline=p.hairline)
-            col = p.text if r["xhov"] else p.tertiary
-            cv.create_line(cx - d + SP1, cy - d + SP1, cx + d - SP1, cy + d - SP1, fill=col, width=1.5)
-            cv.create_line(cx - d + SP1, cy + d - SP1, cx + d - SP1, cy - d + SP1, fill=col, width=1.5)
+        cv.create_text(tx, ROW_H // 2, text=text, anchor="w", fill=p.accent_text if r["sel"] else p.text, font=font)
+        cv.create_text(w - CLOSE_W // 2 - SP1, ROW_H // 2, text="⋯", fill=p.accent if r["xhov"] else p.tertiary, font=self.app.font_section)
+
+    def repaint_rows(self) -> None:
+        """Repeint toutes les lignes (image téléchargée entre-temps)."""
+        for r in self.rows:
+            try:
+                self._paint(r)
+            except tk.TclError:
+                pass
 
     def recolor(self) -> None:
         p = self.app.palette
@@ -250,7 +265,12 @@ class RecentSidebar:
         w = r["cv"].winfo_width()
         if not 0 <= e.x < w or not 0 <= e.y < ROW_H:
             return
-        self._remove(r) if e.x >= w - CLOSE_W - SP1 else self._load(r)
+        if e.x >= w - CLOSE_W - SP1:
+            self._menu(r, e)  # « ⋯ » : même menu que le clic droit
+        elif r["photo"] is not None and e.x < SP2 + r["photo"].width():
+            self.app._show_label_image(r["url"])  # clic sur l'image → aperçu en grand
+        else:
+            self._load(r)
 
     def _move(self, r: dict, d: int) -> str:
         i = self.rows.index(r) + d
@@ -263,24 +283,45 @@ class RecentSidebar:
         self.app.on_load_label()  # même action que « Charger »
 
     def _remove(self, r: dict) -> str:
-        """Retire la ligne (persistance + « Annuler » gérés par l'app), puis remet le focus sur la voisine."""
+        """Supprimer… (confirmation, persistance + « Annuler » gérés par l'app), puis focus sur la voisine."""
         had_focus = r["focus"]
         i = self.rows.index(r) if r in self.rows else 0
-        self.app._remove_recent(r["url"])
+        self.app._delete_label(r["url"])
         if had_focus and self.rows:
             self.rows[min(i, len(self.rows) - 1)]["cv"].focus_set()
         return "break"
 
     def _menu(self, r: dict, e) -> str:
-        menu = tk.Menu(self.app, tearoff=0)
+        return self.post_menu(r["url"], e.x_root, e.y_root)
+
+    def build_menu(self, url: str) -> tk.Menu:
+        """Menu natif d'un label (⋯ / clic droit), reconstruit à chaque ouverture ; l'ancien est détruit."""
+        from app.core.persistence import label_position
+        r = next((x for x in self.rows if x["url"] == url), {"url": url})
+        old = getattr(self, "_ctx_menu", None)
+        if old:
+            old.destroy()
+        i, n = label_position(self.app.mem, url)
+        menu = self._ctx_menu = tk.Menu(self.app, tearoff=0)
         menu.add_command(label="Charger", accelerator="Entrée", command=lambda: self._load(r))
         menu.add_command(label="Copier l'URL", command=lambda: self._copy(r))
         menu.add_command(label="Ouvrir la page Discogs", command=lambda: webbrowser.open(r["url"]))
         menu.add_command(label="Ouvrir dans le Finder", command=lambda: self.app._reveal_label(r["url"]))
         menu.add_separator()
-        menu.add_command(label="Retirer de la liste", accelerator="⌫", command=lambda: self._remove(r))
+        menu.add_command(label="Renommer…", command=lambda: self.app._rename_label(url))
+        menu.add_command(label="Supprimer…", accelerator="⌫", command=lambda: self.app._delete_label(url))
+        menu.add_separator()
+        for text, where, off in (("Monter", "up", i <= 0), ("Monter tout en haut", "top", i <= 0),
+                                 ("Descendre", "down", i < 0 or i >= n - 1), ("Descendre tout en bas", "bottom", i < 0 or i >= n - 1)):
+            menu.add_command(label=text, state="disabled" if off else "normal", command=lambda w=where: self.app._move_label(url, w))
+        menu.add_separator()
+        menu.add_command(label="Trier par ordre alphabétique", state="normal" if n > 1 else "disabled", command=self.app._sort_labels)
+        return menu
+
+    def post_menu(self, url: str, x_root: int, y_root: int) -> str:
+        menu = self.build_menu(url)
         try:
-            menu.tk_popup(e.x_root, e.y_root)
+            menu.tk_popup(x_root, y_root)
         finally:
             menu.grab_release()
         return "break"

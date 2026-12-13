@@ -39,6 +39,14 @@ class UiLogHandler(logging.Handler):
         self.buf: list[str] = []
         self._scheduled = False
 
+    def handle(self, record: logging.LogRecord):
+        # Sans le verrou du handler : emit appelle Tk (after), qui attend le thread principal ;
+        # si le principal logge pendant ce temps, il bloquait sur ce verrou → app figée (plantage 12/12/2026).
+        rv = self.filter(record)
+        if rv:
+            self.emit(rv if isinstance(rv, logging.LogRecord) else record)
+        return rv
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = self.format(record)
@@ -119,6 +127,18 @@ class MixinBootAndUI:
         thumbs = getattr(self.mem, "label_thumbs", None) or {}
         return (thumbs.get(url) or thumbs.get(normalize_label_url(url)[0])) if url else ""
 
+    def _show_label_image(self, url: str) -> None:
+        """Aperçu en grand de l'image du label : la vignette (déjà en cache) tout de suite, puis l'original Discogs."""
+        from app.services.discogs_utils import _download_bytes, get_label_id, label_image_full
+        from .widgets import show_image
+        full = self.__dict__.setdefault("_label_full_urls", {})
+
+        def better():
+            if url not in full:
+                full[url] = label_image_full(get_label_id(url))
+            return _download_bytes(full[url]) if full[url] else None
+        show_image(self, _download_bytes(self._label_thumb_url(url) or ""), self._label_display_name(url), better)
+
     def _label_photo(self, img_url: str, size: int):
         """PhotoImage carré (coins arrondis) de l'image du label, ou None : le téléchargement (thread démon, cache disque)
         se lance au premier appel ; à l'arrivée l'en-tête est resynchronisé (résultat ignoré si le label actif a changé)."""
@@ -143,6 +163,8 @@ class MixinBootAndUI:
                 ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 10, fill=255)
                 sq.putalpha(Image.composite(sq.getchannel("A"), Image.new("L", (size, size), 0), mask))
                 cache[key] = ImageTk.PhotoImage(sq)
+                if getattr(self, "sidebar", None) is not None:
+                    self.sidebar.repaint_rows()  # lignes de « Mes labels » : l'image arrive après le premier rendu
                 if self._label_thumb_url(self._active_label_url()) == img_url:
                     self._sync_header_label()
             except Exception as e:  # noqa: BLE001 - image illisible : placeholder
@@ -486,11 +508,19 @@ class MixinBootAndUI:
         except Exception:
             pass
 
-    def _recolor_pills(self) -> None:
+    def _recolor_pills(self, *rows: str) -> None:
+        """Fond des pastilles = fond de leur ligne ; `rows` : seulement ces lignes (pas d'animation sur toute la liste)."""
         for name in ("actions", "id3", "slsk", "finder"):
             ov = getattr(self, name, None)
-            if ov is not None:
+            if ov is None:
+                continue
+            if not rows:
                 ov.recolor(tones=False)
+                continue
+            for iid in rows:
+                btn = ov.buttons.get(iid)
+                if btn is not None and btn.winfo_ismapped():
+                    btn.set_bg(row_bg(self, self.tree, iid))
 
     def _progress_sync(self) -> None:
         """Barre fine : active tant qu'un loader existe ou qu'un scan / chargement tourne ; déterminée si le loader
@@ -532,7 +562,7 @@ class MixinBootAndUI:
 
                 def out_step(c):
                     self.tree.tag_configure("hover_out", background=c)
-                    self._recolor_pills()
+                    self._recolor_pills(old)
 
                 def out_done(old=old):
                     self._drop_tag(old, "hover_out")
@@ -551,10 +581,10 @@ class MixinBootAndUI:
 
                 def in_step(c):
                     self.tree.tag_configure("hover", background=c)
-                    self._recolor_pills()
+                    self._recolor_pills(iid)
                 animate_color(self, "hover", base, p.hover, 120, in_step)
-            else:
-                self._recolor_pills()
+            elif iid:
+                self._recolor_pills(iid)
         except Exception:
             pass
 
@@ -569,12 +599,12 @@ class MixinBootAndUI:
 
             def step(c):
                 self.tree.tag_configure("flash", background=c)
-                self._recolor_pills()
+                self._recolor_pills(iid)
 
             def done():
                 self._drop_tag(iid, "flash")
                 self._flash_iid = ""
-                self._recolor_pills()
+                self._recolor_pills(iid)
             animate_color(self, "flash", mix(self, p.content, p.success, 0.45), p.renamed, 450, step, done=done)
         except Exception:
             pass
@@ -767,6 +797,64 @@ class MixinBootAndUI:
         self._undo_hide(reset_status=False)
         self._refresh_recent_labels_combobox()
         self._set_status(f"Restauré : {self._label_display_name(url)}")
+
+    # ----- « Mes labels » : renommer / supprimer / réordonner (menu ⋯ de la barre latérale) -----
+    def _is_active_label(self, url: str) -> bool:
+        from app.core.persistence import label_key
+        a = self._pct_decode(self._active_label_url()).strip()
+        return bool(a) and (a == url or (label_key(a) != "" and label_key(a) == label_key(url)))
+
+    def _rename_label(self, url: str) -> None:
+        """Saisie du nom affiché (vide/annulé : ignoré) -> mem.label_names ; en-tête et barre latérale rafraîchis."""
+        from tkinter import simpledialog
+        from app.core.persistence import rename_label, save_memory
+        name = simpledialog.askstring("Renommer le label", "Nom affiché :", initialvalue=self._label_display_name(url), parent=self)
+        if name is None or not rename_label(self.mem, url, name):
+            return
+        save_memory(self.mem)
+        if self._is_active_label(url):
+            self.label_name = self._label_display_name(url)
+        self._refresh_recent_labels_combobox()
+
+    def _delete_label(self, url: str) -> None:
+        """Après confirmation : retire le label de « Mes labels » (aucun fichier touché) ; si actif, bascule sur le premier restant."""
+        from tkinter import messagebox
+        if not messagebox.askyesno("Supprimer le label", f"Retirer {self._label_display_name(url)} de Mes labels ? "
+                                   "Les fichiers ne sont pas modifiés.", parent=self):
+            return
+        active = self._is_active_label(url)
+        self._remove_recent(url)
+        if active:
+            rest = self._recent_label_urls()
+            if rest:
+                self._pick_label(rest[0])
+            else:
+                self.var_label_url.set("")
+                self.label_name = ""
+
+    def _move_label(self, url: str, where: str) -> None:
+        from app.core.persistence import move_label, save_memory
+        if move_label(self.mem, url, where):
+            save_memory(self.mem)
+            self._refresh_recent_labels_combobox()  # barre latérale ET menu de l'en-tête (même liste, reconstruit à l'ouverture)
+
+    def _sort_labels(self) -> None:
+        from app.core.persistence import save_memory, sort_labels
+        if sort_labels(self.mem, self._label_display_name):
+            save_memory(self.mem)
+            self._refresh_recent_labels_combobox()
+
+    def _apply_font_size(self) -> None:
+        """Applique la préférence « Taille du texte » en direct (polices nommées, hauteur de lignes, pastilles, filtres, sidebar)."""
+        from .theming import apply_font_size
+        apply_font_size(self, pref(self.mem, "font_size"))  # émet <<PaletteChanged>> : Pill/LabelPicker/sidebar se repeignent
+        try:
+            self.seg._layout()  # largeur des segments mesurée avec les polices
+            self.seg.repaint()
+            self.finder.reflow_now()  # pastilles de ligne repositionnées avec la nouvelle hauteur
+        except Exception:
+            pass
+        self._refresh_recent_labels_combobox()
 
     # ----- Logs: actions -----
     def _on_log_filter_changed(self) -> None:

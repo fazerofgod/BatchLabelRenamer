@@ -100,6 +100,21 @@ def slsk_paths(mem) -> Tuple[Optional[Path], Optional[Path]]:
     return (Path(d).expanduser() if d else None, Path(t).expanduser() if t else None)
 
 
+_WISH_CACHE: Dict[tuple, List[str]] = {}
+
+
+def _wishlist(data_dir: Optional[Path]) -> List[str]:
+    """Wishlist du dernier .dat, décodée une fois par version du fichier (décodage Python pur ≈ 0,2 s : il ralentit l'UI via le GIL)."""
+    p = latest_dat(data_dir) if data_dir else latest_dat()
+    st = p.stat()
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    if key not in _WISH_CACHE:
+        items = list(DatGraph.from_bytes(p.read_bytes()).wishlist())
+        _WISH_CACHE.clear()
+        _WISH_CACHE[key] = items
+    return _WISH_CACHE[key]
+
+
 def present_texts(data_dir: Optional[Path] = None, target: Optional[Path] = None) -> Dict[str, List[str]]:
     """loose_key -> textes présents : Wishlist du dernier .dat ∪ recherches.txt. Partiel si illisible."""
     out: Dict[str, List[str]] = {}
@@ -108,7 +123,7 @@ def present_texts(data_dir: Optional[Path] = None, target: Optional[Path] = None
         out.setdefault(loose_key(t), []).append(t)
 
     try:
-        for t in DatGraph.from_bytes((latest_dat(data_dir) if data_dir else latest_dat()).read_bytes()).wishlist():
+        for t in _wishlist(data_dir):
             put(t)
     except (FileNotFoundError, DatFormatError, OSError):
         pass
@@ -233,14 +248,18 @@ class MixinSoulseek:
         if iid in self.missing_items:
             return rm.search_text(self.missing_items[iid], dash)
         if iid in self.missing_tracks:
-            return track_query(self.missing_tracks[iid]["title"], self.missing_tracks[iid]["artist"], dash)
+            art = self.missing_tracks[iid]["artist"]
+            art = "" if art.casefold() in ("various", "various artists", "unknown artist") else art  # comme release_track_texts
+            return track_query(self.missing_tracks[iid]["title"], art, dash)
         if self.item_is_folder.get(iid, True):
             return release_query(proposal(iid), name(iid), dash)
         parent = self.tree.parent(iid)
         return track_query(name(iid) or self.tree.item(iid, "text"), release_artist(proposal(parent), name(parent)), dash)
 
     def _slsk_candidates(self, iid: str) -> List[str]:
-        """Textes de recherche possibles d'une ligne racine (ceux que l'ajout a pu écrire)."""
+        """Textes de recherche possibles d'une ligne (ceux que l'ajout a pu écrire)."""
+        if not self._slsk_is_release(iid):  # piste : sa seule requête
+            return [self._slsk_text(iid)]
         if iid in self.missing_items:
             return [rm.search_text(self.missing_items[iid])]  # la comparaison ignore le format (loose_key)
         info = self.folder_items.get(iid) or {}
@@ -251,9 +270,10 @@ class MixinSoulseek:
             cands.append(rm.search_text(rel))
         return [c for c in dict.fromkeys(cands) if c]
 
-    def _refresh_slsk_status(self) -> None:
-        """Pose « ✓ Soulseek » sur les lignes racines déjà présentes dans la Wishlist / recherches.txt (lecture en thread)."""
-        cands = {iid: self._slsk_candidates(iid) for iid in self._all_roots()}
+    def _refresh_slsk_status(self, iids=None) -> None:
+        """Pose « ✓ Soulseek » sur les lignes (racines par défaut) déjà présentes dans la Wishlist / recherches.txt (lecture en thread)."""
+        roots = iids is None
+        cands = {iid: self._slsk_candidates(iid) for iid in (self._all_roots() if roots else iids) if roots or iid in self.slsk.buttons}
         data_dir, target = slsk_paths(self.mem)
 
         def work() -> None:
@@ -406,6 +426,9 @@ class MixinSoulseek:
                     self.slsk.set_state(i, "rest")
                     self._slsk_texts.pop(i, None)
             added = sum(1 for op, _i, _t in items if op == "add")
+            kids = [c for i in dict.fromkeys(i for op, i, _t in items if op == "add") if self.tree.exists(i) for c in self.tree.get_children(i)]
+            if kids:  # « Ajouter toutes les tracks » : les pistes dépliées passent à « ✓ Soulseek »
+                self._refresh_slsk_status(kids)
             if removed:
                 self._set_status("Retiré de Soulseek : " + " ; ".join(dict.fromkeys(removed)))
             if added:

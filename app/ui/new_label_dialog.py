@@ -15,7 +15,8 @@ from PIL import Image, ImageTk
 
 from app.services import discogs_utils
 from app.services.label_guess import deduce_label_name, may_autofill
-from app.core.persistence import normalize_label_url, pref, register_label, save_memory
+from app.core.persistence import label_key, normalize_label_url, pref, register_label, registered_dirs, save_memory, visible_label_urls
+from app.core.utils import list_subdirs
 from app.ui.theming import PAD, SP1, SP2, SP3, SP4, apply_appearance, fade_in, follow_palette, make_label, make_surface
 from app.ui.widgets import Pill, ProgressLine
 
@@ -43,7 +44,7 @@ class NewLabelDialog(tk.Toplevel):
         self.title("Nouveau label")
         self.transient(app)
         apply_appearance(self)
-        follow_palette(self, lambda: hasattr(self, "box") and hasattr(self, "_results") and (self.prog.repaint(), self._render()))  # désabonné à la destruction
+        follow_palette(self, lambda: hasattr(self, "box") and hasattr(self, "_results") and (self.prog.repaint(), self._render(), self._style_list()))  # désabonné à la destruction
         self.withdraw()
         self.var_name = tk.StringVar()
         self.var_url = tk.StringVar()
@@ -61,10 +62,28 @@ class NewLabelDialog(tk.Toplevel):
         self._url_manual = False
         self._auto_val = ""
         self._auto_setting = False
+        self.parent_dir = ""  # dossier parent (n-1) dont la liste affiche les sous-dossiers
+        self._subdirs: list[str] = []
+        self._taken: dict[str, str] = {}  # sous-dossier -> nom du label qui le possède déjà
 
         body = make_surface(self, "Content")
         body.pack(fill="both", expand=True, padx=PAD, pady=(PAD, 0))
         make_label(body, "Nouveau label", font="section").pack(anchor="w", pady=(0, SP3))
+
+        hdr = make_surface(body, "Content")
+        hdr.pack(fill="x")
+        self.lbl_parent = make_label(hdr, "", font="meta", fg="secondary")
+        self.lbl_parent.pack(side="left")
+        Pill(hdr, "Changer…", "plain", self._choose_parent, surface="content").pack(side="right")
+        lrow = make_surface(body, "Content")
+        lrow.pack(fill="x", pady=(SP1, SP3))
+        sb = ttk.Scrollbar(lrow)
+        sb.pack(side="right", fill="y")
+        self.lst_dirs = tk.Listbox(lrow, height=7, activestyle="none", exportselection=False, bd=0, highlightthickness=0,
+                                   font=app.font_body, yscrollcommand=sb.set)
+        self.lst_dirs.pack(side="left", fill="x", expand=True)
+        sb.configure(command=self.lst_dirs.yview)
+        self.lst_dirs.bind("<ButtonRelease-1>", self._pick_dir)
 
         make_label(body, "Dossier du label", font="meta", fg="secondary").pack(anchor="w")
         row = make_surface(body, "Content")
@@ -72,7 +91,7 @@ class NewLabelDialog(tk.Toplevel):
         self.ent_dir = ttk.Entry(row, textvariable=self.var_dir)
         self.ent_dir.pack(side="left", fill="x", expand=True, ipady=3)
         self.ent_dir.bind("<FocusOut>", lambda _e: self._apply_dir())
-        Pill(row, "Choisir…", "secondary", self._choose_dir, surface="content").pack(side="left", padx=(SP2, 0))
+        Pill(row, "Autre dossier…", "secondary", self._choose_dir, surface="content").pack(side="left", padx=(SP2, 0))
         self.lbl_dirhint = make_label(body, "", font="meta", fg="secondary", justify="left", wraplength=WIDTH - 2 * PAD)
         self.lbl_direrr = make_label(body, "", font="meta", fg="error", justify="left", wraplength=WIDTH - 2 * PAD)
         self.dir_anchor = make_surface(body, "Content")  # repère : les notes du dossier s'insèrent juste avant
@@ -94,7 +113,7 @@ class NewLabelDialog(tk.Toplevel):
         self.ent_url.pack(fill="x", pady=(SP1, 0), ipady=3)
         src = make_surface(body, "Content")
         src.pack(fill="x", pady=(SP1, SP3))
-        self.lbl_src = make_label(src, "ex. discogs.com/label/782-Black-Jack", font="meta", fg="tertiary")
+        self.lbl_src = make_label(src, "ex. discogs.com/label/782-…", font="meta", fg="tertiary")
         self.lbl_src.pack(side="left")
         Pill(src, "Saisir l'URL manuellement", "plain", self._go_manual, surface="content").pack(side="right")
 
@@ -111,30 +130,86 @@ class NewLabelDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", self._on_return)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._load_parent(self._initial_parent())
+        self._select_next_dir()
         self.update_idletasks()
         self.geometry(f"{WIDTH}x{self.winfo_reqheight()}+{app.winfo_rootx() + max(0, (app.winfo_width() - WIDTH) // 2)}+{app.winfo_rooty() + 60}")
         self.resizable(False, False)
         fade_in(self)
         self.deiconify()
-        self.ent_dir.focus_set()  # focus dans SA fenêtre (ouverte par l'utilisateur), sans activer l'app
-        self._auto_job = self.after(150, self._auto_choose)  # action sollicitée : ouvre directement le sélecteur natif
+        self.lst_dirs.focus_set()  # focus dans SA fenêtre (ouverte par l'utilisateur), sans activer l'app
 
-    def _auto_choose(self) -> None:
+    # --- liste des dossiers du parent (n-1) -------------------------------------------------------------------------
+    def _initial_parent(self) -> str:
+        mem = self.app.mem
+        base = (getattr(mem, "assoc_url2dir", None) or {}).get(self.app._active_label_url()) or getattr(mem, "last_parent_dir", "") or str(Path.home())
+        return str(Path(base).parent)
+
+    def _load_parent(self, parent: str) -> None:
+        """Affiche les sous-dossiers de `parent` ; les dossiers déjà enregistrés sont grisés."""
+        self.parent_dir = parent
+        home = str(Path.home())
+        self.lbl_parent.configure(text="Dossiers dans " + ("~" + parent[len(home):] if parent.startswith(home) else parent))
         try:
-            if not self.winfo_exists() or self.var_dir.get().strip():
-                return
-        except tk.TclError:
+            self._subdirs = list_subdirs(parent)
+            note = "Aucun sous-dossier" if not self._subdirs else ""
+        except OSError:
+            self._subdirs, note = [], "Dossier introuvable ou illisible"
+        taken = registered_dirs(self.app.mem)
+        self._taken = {n: self.app._label_display_name(taken[d]) for n in self._subdirs
+                       if (d := self.app._norm_dir(Path(parent) / n)) in taken}
+        self.lst_dirs.delete(0, "end")
+        for n in self._subdirs:
+            self.lst_dirs.insert("end", f"{n} — déjà ajouté ({self._taken[n]})" if n in self._taken else n)
+        if note:
+            self.lst_dirs.insert("end", note)
+        self._style_list()
+        self._fit()
+
+    def _select_next_dir(self) -> None:
+        """Présélectionne le premier dossier libre qui suit celui du label actif (le dernier ajouté)."""
+        cur = (getattr(self.app.mem, "assoc_url2dir", None) or {}).get(self.app._active_label_url())
+        if not cur or self.app._norm_dir(Path(cur).parent) != self.app._norm_dir(self.parent_dir):
             return
-        self._choose_dir()
-        if not self.var_dir.get().strip():
-            self._dir_note("Choisissez le dossier qui contient les releases du label.")
+        names = [self.app._norm_dir(Path(self.parent_dir) / n) for n in self._subdirs]
+        start = names.index(self.app._norm_dir(cur)) + 1 if self.app._norm_dir(cur) in names else len(names)
+        i = next((j for j in range(start, len(names)) if self._subdirs[j] not in self._taken), None)
+        if i is not None:  # dernier dossier ou tous les suivants déjà ajoutés : pas de présélection
+            self.lst_dirs.selection_set(i)
+            self.lst_dirs.see(i)
+            self._pick_dir()
+
+    def _style_list(self) -> None:
+        p = self.app.palette
+        lb = self.lst_dirs
+        lb.configure(bg=p.content, fg=p.text, selectbackground=p.selection, selectforeground=p.text)
+        for i in range(lb.size()):
+            dim = i >= len(self._subdirs) or self._subdirs[i] in self._taken
+            lb.itemconfig(i, fg=p.tertiary if dim else p.text, selectforeground=p.tertiary if dim else p.text)
+
+    def _choose_parent(self) -> None:
+        path = filedialog.askdirectory(parent=self, title="Dossier contenant les labels", initialdir=self.parent_dir if Path(self.parent_dir).is_dir() else str(Path.home()))
+        if path:
+            self._load_parent(path)
+
+    def _pick_dir(self, e=None) -> None:
+        if e is not None:  # clic sous la dernière ligne : Tk sélectionne la dernière, on l'ignore
+            box = self.lst_dirs.bbox(self.lst_dirs.nearest(e.y))
+            if not box or not box[1] <= e.y <= box[1] + box[3]:
+                self.lst_dirs.selection_clear(0, "end")
+                return
+        sel = self.lst_dirs.curselection()
+        if not sel or sel[0] >= len(self._subdirs):
+            return
+        name = self._subdirs[sel[0]]
+        if name in self._taken:
+            self.lst_dirs.selection_clear(0, "end")
+            return self._dir_note(err=f"Ce dossier est déjà enregistré pour {self._taken[name]}")
+        self.var_dir.set(str(Path(self.parent_dir) / name))
+        self._apply_dir()
 
     def destroy(self) -> None:
         self._gen += 1  # invalide toute réponse en vol
-        try:
-            self.after_cancel(self._auto_job)
-        except (tk.TclError, AttributeError):
-            pass
         if self._job is not None:
             try:
                 self.after_cancel(self._job)
@@ -146,7 +221,9 @@ class NewLabelDialog(tk.Toplevel):
     # --- recherche -------------------------------------------------------------------------------------------------
     def _on_return(self, _e=None) -> None:
         f = self.focus_get()
-        if f is self.ent_dir:
+        if f is self.lst_dirs:
+            self._pick_dir()
+        elif f is self.ent_dir:
             self._apply_dir()
         elif f is self.ent_name:
             self._search_now()
@@ -203,14 +280,16 @@ class NewLabelDialog(tk.Toplevel):
 
     # --- résultats -------------------------------------------------------------------------------------------------
     def _show(self, results: list, msg: str) -> None:
-        self._results, self._sel = results, (0 if results else -1)
+        vis = visible_label_urls(self.app.mem)
+        first = next((i for i, r in enumerate(results) if label_key(r["url"]) not in vis), 0)  # préfère un label absent de l'app
+        self._results, self._sel = results, (first if results else -1)
         self._thumbs = {}
         self.lbl_state.configure(text=msg or " ")
         self._render()
         if results and pref(self.app.mem, "label_images"):
             threading.Thread(target=self._thumb_worker, args=(self._gen, [r.get("thumb") or "" for r in results]), daemon=True).start()
         if not self._url_manual:  # sans résultat, l'URL d'une ancienne suggestion ne doit pas survivre au nouveau nom
-            self._set_auto(results[0]["url"] if results else "")
+            self._set_auto(results[first]["url"] if results else "")
 
     def _thumb_worker(self, gen: int, urls: list) -> None:
         raw = {i: discogs_utils._download_bytes(u) for i, u in enumerate(urls) if u}
@@ -243,6 +322,7 @@ class NewLabelDialog(tk.Toplevel):
         for w in self.box.winfo_children():
             w.destroy()
         p = self.app.palette
+        vis = visible_label_urls(self.app.mem)
         for i, r in enumerate(self._results):
             bg = "selection" if i == self._sel else "content"
             row = tk.Frame(self.box, bg=getattr(p, bg), cursor="pointinghand")
@@ -252,9 +332,9 @@ class NewLabelDialog(tk.Toplevel):
             txt = tk.Frame(row, bg=getattr(p, bg), cursor="pointinghand")
             txt.pack(side="left", fill="x", expand=True, pady=2)
             slug = r["url"].replace("https://www.", "")
-            meta = f"ID {r['id']} · {slug}" + (" · correspondance exacte" if r.get("score") == 100 else "")
+            meta = f"ID {r['id']} · {slug}" + (" · correspondance exacte" if r.get("score") == 100 else "") + (" · déjà dans l'app" if label_key(r["url"]) in vis else "")
             parts = [make_label(txt, r["title"], font="body", bg=bg, anchor="w"),
-                     make_label(txt, meta, font="meta", fg="secondary", bg=bg, anchor="w")]
+                     make_label(txt, meta, font="meta", fg="tertiary" if label_key(r["url"]) in vis else "secondary", bg=bg, anchor="w")]
             for w in parts:
                 w.pack(fill="x", padx=(0, SP2))
             self._link(txt, r["url"], bg).pack(anchor="w")
@@ -307,6 +387,14 @@ class NewLabelDialog(tk.Toplevel):
         if not self._auto_setting and self.var_url.get() != self._auto_val:
             self._url_manual = True
         self._refresh_src()
+        self._error(self._url_dup_msg() or " ")
+
+    def _url_dup_msg(self) -> str:
+        k = label_key(self.var_url.get())
+        if not k or k not in visible_label_urls(self.app.mem):
+            return ""
+        url = next((u for u in self.app.mem.recent_labels if label_key(u) == k), k)
+        return f"Ce label est déjà dans l'app : {self.app._label_display_name(url)}"
 
     def _refresh_src(self) -> None:
         if self._url_manual:
@@ -321,7 +409,7 @@ class NewLabelDialog(tk.Toplevel):
         self.ent_url.focus_set()
 
     def _choose_dir(self) -> None:
-        initial = self.var_dir.get().strip() or getattr(self.app.mem, "last_parent_dir", "") or str(Path.home())
+        initial = self.parent_dir
         path = filedialog.askdirectory(parent=self, title="Dossier du label",
                                        initialdir=initial if Path(initial).is_dir() else str(Path.home()))
         if path:
@@ -348,8 +436,10 @@ class NewLabelDialog(tk.Toplevel):
         if not Path(d).is_dir():
             return self._dir_note(err=f"Dossier introuvable : {d}")  # non mémorisé : réévalué à la prochaine Entrée
         self._dir_applied = d
-        url = (getattr(self.app.mem, "assoc_dir2url", None) or {}).get(self.app._norm_dir(d), "")
-        self._dir_note(f"Déjà associé à {self.app._label_display_name(url)} — il sera réassocié." if url else "")
+        url = registered_dirs(self.app.mem).get(self.app._norm_dir(d), "")
+        self._dir_note(err=f"Ce dossier est déjà enregistré pour {self.app._label_display_name(url)}" if url else "")
+        if url:
+            return
         name = deduce_label_name(Path(d).name)
         if name and may_autofill(self.var_name.get(), self._deduced):
             self._deduced, self._filling = name, True
@@ -370,6 +460,12 @@ class NewLabelDialog(tk.Toplevel):
         if not folder or not Path(folder).is_dir():
             self.ent_dir.focus_set()
             return self._dir_note(err=f"Dossier introuvable : {folder}" if folder else "Le dossier du label est obligatoire.")
+        taken = registered_dirs(self.app.mem).get(self.app._norm_dir(folder), "")
+        if taken:
+            self.ent_dir.focus_set()
+            return self._dir_note(err=f"Ce dossier est déjà enregistré pour {self.app._label_display_name(taken)}")
+        if msg := self._url_dup_msg():
+            return self._error(msg)
         name = self.var_name.get().strip()
         name = next((r["title"] for r in self._results if r["title"] and normalize_label_url(r["url"])[0] == url), name)
         app = self.app

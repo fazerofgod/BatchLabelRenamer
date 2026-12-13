@@ -7,7 +7,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from app.core.paths import get_project_root
 
@@ -18,8 +18,9 @@ MEM_PATH = Path(get_project_root()) / "data" / "memory.json"
 _SAVE_LOCK = threading.Lock()
 
 
-def normalize_recents(urls, new: str = "", limit: int = 20) -> list:
-    """Formes décodées (%XX), dédoublonnées, `new` en tête, `limit` max."""
+def normalize_recents(urls, new: str = "", limit: int | None = None) -> list:
+    """Formes décodées (%XX), dédoublonnées (1re occurrence gardée), `new` en tête ; `limit` max (None = pas de troncature :
+    « Mes labels » est la liste des labels gérés, dans l'ordre choisi par l'utilisateur)."""
     from urllib.parse import unquote
     out: list = []
     for u in ([new] if new else []) + [str(x) for x in urls or []]:
@@ -39,9 +40,21 @@ DEFAULT_PREFS: Dict[str, Any] = {
     "slsk_dash": False, "slsk_confirm_remove": True,
     "theme": "system",  # system | light | dark
     "density": "standard",  # compact | standard | comfortable
+    "font_size": 13,  # taille du texte courant en px, entier de FONT_MIN à FONT_MAX (les autres tailles suivent, cf. theming.font_sizes)
 }
+FONT_MIN, FONT_MAX = 8, 16
+_LEGACY_FONT = {"small": 12, "standard": 13, "large": 15, "xlarge": 16}  # anciennes valeurs texte
 PREF_CHOICES = {"finder_reveal": ("open", "select"), "theme": ("system", "light", "dark"),
                 "density": ("compact", "standard", "comfortable")}
+
+
+def coerce_font_size(v: Any) -> Optional[int]:
+    """Taille du texte valide (entier borné à [FONT_MIN, FONT_MAX]) ; ancienne valeur texte convertie ; sinon None."""
+    if isinstance(v, str):
+        v = _LEGACY_FONT.get(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return None
+    return max(FONT_MIN, min(FONT_MAX, int(round(v))))
 
 
 def pref(mem: Any, key: str) -> Any:
@@ -54,6 +67,10 @@ def clean_prefs(raw: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in (raw.items() if isinstance(raw, dict) else ()):
         d = DEFAULT_PREFS.get(k)
+        if k == "font_size":
+            if (v := coerce_font_size(v)) is not None:
+                out[k] = v
+            continue
         if d is None or type(v) is not type(d):
             continue
         if k in PREF_CHOICES and v not in PREF_CHOICES[k]:
@@ -75,9 +92,58 @@ def forget_label(mem: Any, url: str) -> None:
 
 
 def restore_label(mem: Any, url: str) -> None:
-    """Remet un label masqué en tête des récents et le retire des masqués."""
+    """Remet un label masqué en fin de « Mes labels » (sauf s'il y est déjà) et le retire des masqués."""
     forget_label(mem, url)
-    mem.recent_labels = normalize_recents(getattr(mem, "recent_labels", []), new=url)
+    mem.recent_labels = normalize_recents([*(getattr(mem, "recent_labels", []) or []), url])
+
+
+def label_position(mem: Any, url: str) -> tuple[int, int]:
+    """(index de `url` dans « Mes labels » ou -1, nombre de labels) ; URL comparée sous forme décodée."""
+    from urllib.parse import unquote
+    rl = normalize_recents(getattr(mem, "recent_labels", []))
+    u = unquote(url or "").strip()
+    return (rl.index(u) if u in rl else -1), len(rl)
+
+
+def move_label(mem: Any, url: str, where: str) -> bool:
+    """Déplace `url` dans mem.recent_labels : where = "up" | "top" | "down" | "bottom". True si l'ordre a changé
+    (URL absente, position inchangée ou `where` inconnu : False, rien n'est modifié)."""
+    i, n = label_position(mem, url)
+    j = {"up": max(i - 1, 0), "top": 0, "down": min(i + 1, n - 1), "bottom": n - 1}.get(where, i)
+    if i < 0 or j == i:
+        return False
+    rl = normalize_recents(getattr(mem, "recent_labels", []))
+    rl.insert(j, rl.pop(i))
+    mem.recent_labels = rl
+    return True
+
+
+def sort_labels(mem: Any, name_of) -> bool:
+    """Trie mem.recent_labels par nom affiché (`name_of(url)`), sans tenir compte de la casse ni des accents.
+    True si l'ordre a changé."""
+    import unicodedata
+    def key(u: str) -> str:
+        n = unicodedata.normalize("NFKD", name_of(u) or u)
+        return "".join(c for c in n if not unicodedata.combining(c)).casefold()
+    rl = normalize_recents(getattr(mem, "recent_labels", []))
+    out = sorted(rl, key=key)
+    mem.recent_labels = out
+    return out != rl
+
+
+def rename_label(mem: Any, url: str, name: str) -> bool:
+    """Nom affiché d'un label : mem.label_names[URL normalisée] (même clé que _store_label_name). Nom vide : ignoré (False).
+    Une entrée historique stockée sous l'URL brute est mise à jour aussi (elle est lue en premier par l'affichage)."""
+    from urllib.parse import unquote
+    name, u = (name or "").strip(), unquote(url or "").strip()
+    if not name or not u:
+        return False
+    if not isinstance(getattr(mem, "label_names", None), dict):
+        mem.label_names = {}
+    mem.label_names[normalize_label_url(u)[0] or u] = name
+    if u in mem.label_names:
+        mem.label_names[u] = name
+    return True
 
 
 def set_assoc(mem: Any, dkey: str, url: str) -> None:
@@ -108,9 +174,27 @@ def normalize_label_url(raw: str) -> tuple[str, str]:
     return u, ""
 
 
+def label_key(url: str) -> str:
+    """Clé de comparaison d'un label : URL normalisée sans segment de langue (/fr/). "" si invalide."""
+    import re
+    return re.sub(r"^(https?://[^/]+)/[a-z]{2}(?:-[a-z]{2})?/label/", r"\1/label/", normalize_label_url(url)[0], flags=re.I)
+
+
+def visible_label_urls(mem: Any) -> set[str]:
+    """Clés (label_key) des labels visibles dans l'app : récents moins masqués."""
+    hidden = {label_key(h) for h in getattr(mem, "hidden_labels", []) or []}
+    return {k for k in (label_key(u) for u in getattr(mem, "recent_labels", []) or []) if k and k not in hidden}
+
+
+def registered_dirs(mem: Any) -> dict[str, str]:
+    """Dossier normalisé -> url, pour les seuls labels visibles (un label masqué libère son dossier)."""
+    vis = visible_label_urls(mem)
+    return {d: u for d, u in (getattr(mem, "assoc_dir2url", None) or {}).items() if u and label_key(u) in vis}
+
+
 def register_label(mem: Any, url: str, folder: str = "", name: str = "", thumb: str = "") -> None:
-    """Nouveau label : URL en tête des récents ; associe le dossier local (choix explicite : écrase) s'il est donné."""
-    mem.recent_labels = normalize_recents(getattr(mem, "recent_labels", []), new=url)
+    """Nouveau label : URL ajoutée en fin de « Mes labels » (un label déjà présent garde sa place) ; associe le dossier local (choix explicite : écrase) s'il est donné."""
+    mem.recent_labels = normalize_recents([*(getattr(mem, "recent_labels", []) or []), url])
     forget_label(mem, url)  # un label ré-ajouté n'est plus masqué
     if name:
         if not isinstance(getattr(mem, "label_names", None), dict):
@@ -129,11 +213,12 @@ def _default_mem() -> SimpleNamespace:
     Modèle mémoire rétro-compatible et extensible.
     """
     return SimpleNamespace(
-        recent_labels=[],
+        recent_labels=[],  # « Mes labels » : URLs dans l'ordre choisi par l'utilisateur (nom de clé historique)
         label_names={},  # url -> nom Discogs exact
         label_thumbs={},  # url normalisée -> URL de l'image du label
         hidden_labels=[],  # URLs retirées définitivement de la barre latérale (restaurables dans Réglages)
         prefs={},  # réglages (clés de DEFAULT_PREFS) ; absent = valeur par défaut
+        last_label_url="",  # dernier label chargé : rouvert au démarrage (l'ordre de « Mes labels » est manuel)
         last_parent_dir="",
         cat_map={},  # catno -> {label_id, label_url, label_name}
         auto_link_enabled=True,
@@ -145,7 +230,7 @@ def _default_mem() -> SimpleNamespace:
 
 def _to_plain_dict(mem: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
-    for k in ("recent_labels", "last_parent_dir", "cat_map", "auto_link_enabled", "cover_prefs", "assoc_dir2url", "label_names", "label_thumbs", "hidden_labels", "prefs"):
+    for k in ("recent_labels", "last_parent_dir", "cat_map", "auto_link_enabled", "cover_prefs", "assoc_dir2url", "label_names", "label_thumbs", "hidden_labels", "prefs", "last_label_url"):
         out[k] = getattr(mem, k, _default_mem().__dict__.get(k))
     return out
 
@@ -183,6 +268,8 @@ def load_memory() -> SimpleNamespace:
         if isinstance(raw.get("hidden_labels"), list):
             mem.hidden_labels = normalize_recents([x for x in raw["hidden_labels"] if isinstance(x, str)], limit=HIDDEN_MAX)
         mem.prefs = clean_prefs(raw.get("prefs"))
+        if isinstance(raw.get("last_label_url"), str):
+            mem.last_label_url = raw["last_label_url"]
 
         # cover_prefs
         prefs = raw.get("cover_prefs")

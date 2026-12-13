@@ -140,32 +140,42 @@ class MixinMissing:
         if not missing:
             return
         self._cover_placeholder_img = getattr(self, "_cover_placeholder_img", None) or self._make_cover_placeholder()
+        iids = []
         for rel in missing:
             iid = self.tree.insert("", "end", text=missing_label(rel), values=("Manquant", "", ""),
                                    tags=("even", "missing"), image=self._cover_placeholder_img)
             self.missing_items[iid] = rel
             self.item_is_folder[iid] = False
             self.tree.insert(iid, "end", text="__placeholder__", values=("", "", ""))
-            self.slsk.ensure_button(iid, "+ SLSK")
+            iids.append(iid)
+        self._missing_buttons_in_batches(iids)
+
+    def _missing_buttons_in_batches(self, iids: List[str], size: int = 25) -> None:
+        """Pastilles « + SLSK » créées par paquets (une pastille = un widget) : l'interface respire entre deux paquets."""
+        batch = [i for i in iids[:size] if i in self.missing_items]  # lignes retirées entre-temps (nouvelle fusion) : ignorées
+        for iid in batch:
+            self.slsk.ensure_button(iid, "+ SLSK", reflow=False)
+        if batch:
+            self.slsk.reflow_now()
+        if iids[size:]:
+            self.after(1, lambda: self._missing_buttons_in_batches(iids[size:], size))
 
     # ---------- Dépliage d'une release manquante : tracklist Discogs ----------
     def _populate_missing(self, iid: str) -> None:
         rel = self.missing_items.get(iid)
         if not rel:
             return
-        for c in list(self.tree.get_children(iid)):
+        for c in self.tree.get_children(iid):  # ligne d'attente gardée jusqu'à la tracklist : la release s'ouvre et garde son chevron
             if (self.tree.item(c, "text") or "") == "__placeholder__":
-                self.tree.delete(c)
+                self.tree.item(c, text="Chargement des pistes…")
         rid = rel.get("id")
 
         def work() -> None:
             det, err = self.release_details_cache.get(rid), None
             if not det:
-                try:
-                    with self._discogs_sem:  # même limiteur que les autres appels Discogs
-                        det = self.release_details_cache.get(rid) or fetch_release_details(rid)
-                        self.release_details_cache[rid] = det
-                        time.sleep(0.1)
+                try:  # clic de l'utilisateur : hors de la file _discogs_sem (le limiteur de discogs_utils suffit)
+                    det = self.release_details_cache.get(rid) or fetch_release_details(rid)
+                    self.release_details_cache[rid] = det
                 except Exception as e:  # noqa: BLE001
                     err = self._friendly_error(e)
             self.after(0, lambda: apply(det, err))
@@ -174,7 +184,9 @@ class MixinMissing:
             if iid not in self.missing_items or not self.tree.exists(iid):
                 return
             if err or not det:
-                self.tree.insert(iid, "end", text="__placeholder__", values=("", "", ""))  # nouvel essai possible
+                self.tree.item(iid, open=False)
+                for c in self.tree.get_children(iid):
+                    self.tree.item(c, text="__placeholder__")  # nouvel essai possible
                 self.__dict__.setdefault("_pending_open", set()).discard(iid)
                 self._set_status(f"Tracklist indisponible : {err or 'vide'}", "error")
                 return
@@ -187,7 +199,11 @@ class MixinMissing:
                 child = self.tree.insert(iid, "end", text=f"{pos:<3} {n:02d} │ {title}", values=("", "", ""),
                                          tags=self._child_tags(iid, missing=True))
                 self.item_is_folder[child] = False
-                self.missing_tracks[child] = {"title": title, "artist": det.get("artist") or rel.get("artist") or ""}
+                arts = det.get("track_artists") or []  # compilation : artiste de la piste plutôt que « Various »
+                self.missing_tracks[child] = {"title": title, "artist": (arts[n - 1] if n - 1 < len(arts) else "")
+                                              or det.get("artist") or rel.get("artist") or ""}
+                self.slsk.ensure_button(child, "+ SLSK")  # ajout Soulseek à l'unité
+            self._refresh_slsk_status(self.tree.get_children(iid))
             if iid in getattr(self, "_pending_open", ()):
                 self._pending_open.discard(iid)
                 self.tree.item(iid, open=True)

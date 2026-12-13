@@ -60,7 +60,9 @@ class MemoryTests(unittest.TestCase):
     def test_recents(self):
         n = persistence.normalize_recents(["http://x/a%20b", "http://x/a b", "http://y"], new="http://y")
         self.assertEqual(n, ["http://y", "http://x/a b"])
-        self.assertEqual(len(persistence.normalize_recents([f"u{i}" for i in range(30)])), 20)
+        # plus de troncature par défaut (liste « Mes labels » illimitée) ; limit explicite toujours possible
+        self.assertEqual(len(persistence.normalize_recents([f"u{i}" for i in range(30)])), 30)
+        self.assertEqual(len(persistence.normalize_recents([f"u{i}" for i in range(30)], limit=20)), 20)
 
 
 if __name__ == "__main__":

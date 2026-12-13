@@ -13,10 +13,10 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Iterable, Optional
 
 from app.core.env_file import save_env_var
-from app.core.paths import get_data_dir
-from app.core.persistence import DEFAULT_PREFS, forget_label, pref, restore_label, save_memory
+from app.core.paths import app_version, get_data_dir
+from app.core.persistence import DEFAULT_PREFS, FONT_MAX, FONT_MIN, forget_label, pref, restore_label, save_memory
 from app.services.discogs_utils import check_token, get_token
-from app.ui.theming import (DENSITY_PX, PAD, SP1, SP2, SP3, SP4, app_of, apply_appearance, fade_in, follow_palette, make_hairline,
+from app.ui.theming import (DENSITY_PX, PAD, SP1, SP2, SP3, SP4, app_of, apply_appearance, apply_font_size, fade_in, follow_palette, make_hairline,
                             make_label, make_surface, set_theme)
 from app.ui.widgets import Pill
 from app.utils.patterns import DEFAULTS, load_patterns, render_folder_pattern, render_track_pattern, save_patterns
@@ -202,6 +202,8 @@ class SettingsWindow(tk.Toplevel):
         self.var_confirm = tk.BooleanVar(value=pref(mem, "slsk_confirm_remove"))
         self.var_theme = tk.StringVar(value=pref(mem, "theme"))
         self.var_density = tk.StringVar(value=pref(mem, "density"))
+        self.var_font = tk.IntVar(value=pref(mem, "font_size"))
+        self._font_orig, self._font_job, self._saved = self.var_font.get(), None, False
         self._hidden = list(getattr(mem, "hidden_labels", []) or [])  # copie de travail : appliquée à l'enregistrement
         self._restore: list = []
         self._forget: list = []
@@ -216,6 +218,7 @@ class SettingsWindow(tk.Toplevel):
         nav = make_surface(self, "Sidebar", width=NAV_W)
         nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
+        self.nav = nav
         make_hairline(self, vertical=True).pack(side="left", fill="y")
         self._build_nav(nav)
         right = make_surface(self, "Content")
@@ -244,6 +247,7 @@ class SettingsWindow(tk.Toplevel):
         self.update_idletasks()
         self.geometry(f"{WIDTH}x{HEIGHT}")
         self.minsize(640, 500)
+        self._fit_width()
         self._center()
         fade_in(self)
         self.deiconify()
@@ -258,6 +262,19 @@ class SettingsWindow(tk.Toplevel):
             self.cv.configure(background=self.p.content)
         except (tk.TclError, AttributeError):
             pass
+        self._fit_width()
+
+    def _fit_width(self) -> None:
+        """« Taille du texte » : élargit la navigation et la fenêtre pour que rien ne soit tronqué (ne rétrécit jamais)."""
+        try:
+            f = self.app.font_body
+            nav_w = max(NAV_W, max(f.measure(t) for _k, t in SECTIONS) + 2 * (SP3 + SP2) + 12)
+            self.nav.configure(width=nav_w)
+            need = WIDTH + nav_w - NAV_W + max(0, int(f.cget("size")) - 13) * 40  # le contenu grandit aussi
+            if self.winfo_width() < need:
+                self.geometry(f"{need}x{max(self.winfo_height(), HEIGHT)}")
+        except (tk.TclError, AttributeError, ValueError):
+            pass  # appelé avant la construction de la navigation
 
     # --- helpers de mise en page
     def _center(self) -> None:
@@ -363,6 +380,8 @@ class SettingsWindow(tk.Toplevel):
             lb.bind("<Enter>", lambda _e, k=key: self._nav_hover(k, True))
             lb.bind("<Leave>", lambda _e, k=key: self._nav_hover(k, False))
             self._nav[key] = lb
+        if app_version():  # toujours visible, quelle que soit la section
+            make_label(nav, f"Version {app_version()}", font="meta", fg="tertiary", bg="bar", anchor="w").pack(side="bottom", fill="x", padx=SP3 + SP3, pady=SP4)
 
     def _nav_hover(self, key: str, on: bool) -> None:
         if key != self._cur:
@@ -442,6 +461,7 @@ class SettingsWindow(tk.Toplevel):
         f = self._section(page, "Finder")
         self._meta(f, "Les boutons « Finder » et « Ouvrir dans le Finder » :").pack(anchor="w")
         self._radios(f, self.var_finder, (("Ouvrent le dossier", "open"), ("Le sélectionnent dans le Finder", "select")))
+
 
     def _refresh_dir(self) -> None:
         d = self.var_dir.get().strip()
@@ -617,10 +637,47 @@ class SettingsWindow(tk.Toplevel):
         self._radios(f, self.var_density, tuple((f"{t} ({DENSITY_PX[k]} px)", k) for t, k in
                                                (("Compacte", "compact"), ("Standard", "standard"), ("Confortable", "comfortable"))))
         self._note(f, "Appliqué au prochain lancement.")
+        f = self._section(page, "Taille du texte")
+        row = make_surface(f, "Content")
+        row.pack(fill="x", pady=(SP1, 0))
+        self.font_scale = ttk.Scale(row, from_=FONT_MIN, to=FONT_MAX, orient="horizontal", length=240)
+        self.font_scale.set(self.var_font.get())
+        self.font_scale.configure(command=self._font_moved)  # après set() : l'étiquette n'existe pas encore
+        self.font_scale.pack(side="left")
+        self.lbl_font = make_label(row, f"{self.var_font.get()} px", font="body")
+        self.lbl_font.pack(side="left", padx=(SP3, SP3))
+        Pill(row, f"Par défaut ({DEFAULT_PREFS['font_size']} px)", "plain",
+             lambda: self.font_scale.set(DEFAULT_PREFS["font_size"]), surface="content").pack(side="left")
         f = self._section(page, "Labels masqués de la barre latérale")
         self.hidden_box = make_surface(f, "Content")
         self.hidden_box.pack(fill="x")
         self._render_hidden()
+
+    def _font_moved(self, raw) -> None:
+        """Pas de 1 : l'étiquette suit le curseur ; l'aperçu (polices de toute l'app) est appliqué après un court délai."""
+        v = round(float(raw))
+        if float(raw) != v:
+            self.font_scale.set(v)  # re-déclenche cette méthode avec la valeur entière
+            return
+        self.var_font.set(v)
+        self.lbl_font.configure(text=f"{v} px")
+        if self._font_job:
+            self.after_cancel(self._font_job)
+        self._font_job = self.after(60, self._font_preview)
+
+    def _font_preview(self) -> None:
+        self._font_job = None
+        apply_font_size(self.app, self.var_font.get())
+
+    def destroy(self) -> None:
+        """Annuler / Échap / fermeture : l'aperçu de la taille du texte est annulé (sauf après Enregistrer)."""
+        if self._font_job:
+            self.after_cancel(self._font_job)
+            self._font_job = None
+        if not self._saved and self.var_font.get() != self._font_orig:
+            self.var_font.set(self._font_orig)
+            apply_font_size(self.app, self._font_orig)
+        super().destroy()
 
     def _render_hidden(self) -> None:
         for w in self.hidden_box.winfo_children():
@@ -703,7 +760,9 @@ class SettingsWindow(tk.Toplevel):
                      "label_images": bool(self.var_images.get()),
                      "slsk_dir": self.var_slsk_dir.get().strip(), "slsk_target": self.var_slsk_target.get().strip(),
                      "slsk_dash": self.var_dash.get() == "dash", "slsk_confirm_remove": bool(self.var_confirm.get()),
-                     "theme": self.var_theme.get(), "density": self.var_density.get()}
+                     "theme": self.var_theme.get(), "density": self.var_density.get(),
+                     "font_size": self.var_font.get()}
+        self._saved = True
         for url in self._restore:
             restore_label(mem, url)
         for url in self._forget:
@@ -719,6 +778,8 @@ class SettingsWindow(tk.Toplevel):
             app._refresh_recent_labels_combobox()  # sidebar + en-tête (images)
         if dir_changed and new_dir:
             app._apply_parent_dir(new_dir)  # même effet que « Choisir un dossier » (ancien flux), sans redemander
+        if mem.prefs["font_size"] != old_prefs.get("font_size", DEFAULT_PREFS["font_size"]):
+            app._apply_font_size()  # en direct : polices, hauteur de lignes, pastilles, filtres, barre latérale
         dens = mem.prefs["density"] != old_prefs.get("density", DEFAULT_PREFS["density"])
         if hasattr(app, "_set_status"):
             app._set_status("Réglages enregistrés" + (" (densité appliquée au prochain lancement)" if dens else ""))

@@ -17,6 +17,17 @@ def natural_sort(items: Iterable[str]) -> List[str]:
     return list(natsorted(items, alg=0))
 
 
+def list_subdirs(parent: str) -> List[str]:
+    """Noms des sous-dossiers de `parent` (hors cachés « . ») : ceux qui commencent par un caractère spécial
+    d'abord, puis ordre lexicographique sans casse ni accents. OSError si illisible."""
+    import os
+    def key(n: str):
+        flat = "".join(c for c in unicodedata.normalize("NFKD", n) if not unicodedata.combining(c)).casefold()
+        return (n[:1].isalnum(), flat, n)
+    with os.scandir(parent) as it:
+        return sorted((e.name for e in it if not e.name.startswith(".") and e.is_dir()), key=key)
+
+
 def normalize_text(s: str) -> str:
     """
     Normalise les textes pour matching: lower, strip accents, reduce spaces.

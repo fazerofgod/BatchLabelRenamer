@@ -7,6 +7,7 @@ Gestion des chemins (project root, data, logs).
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional, Tuple
@@ -17,6 +18,20 @@ APP_SUPPORT_NAME = "BatchLabelRenamer"
 def is_frozen() -> bool:
     """True dans l'app .app construite par PyInstaller (le code est alors en lecture seule)."""
     return bool(getattr(sys, "frozen", False))
+
+
+def app_version(plist_path: Optional[Path] = None, conf_path: Optional[Path] = None) -> str:
+    """Version de l'app : Info.plist du bundle (gelée) ou VERSION de packaging/app.conf (dev) ; "" si introuvable."""
+    try:
+        if is_frozen() or plist_path:
+            import plistlib
+            plist = plist_path or Path(sys.executable).parents[1] / "Info.plist"
+            return str(plistlib.loads(Path(plist).read_bytes()).get("CFBundleShortVersionString", ""))
+        conf = conf_path or Path(__file__).resolve().parents[2] / "packaging" / "app.conf"
+        m = re.search(r'^VERSION="([^"]*)"', Path(conf).read_text(encoding="utf-8"), re.M)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
 
 def get_app_support_dir() -> Path:

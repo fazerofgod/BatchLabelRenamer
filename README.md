@@ -8,6 +8,8 @@ Application macOS pour ranger une collection de musique **label par label** à p
 
 ➡️ **[Dernière version (.dmg)](../../releases/latest)** — Apple Silicon et Intel.
 
+La version est affichée dans le titre de la fenêtre et dans Réglages ; elle s'incrémente à chaque commit (`commit_BatchLabelRenamer.command`, source : `VERSION` de `packaging/app.conf`).
+
 Ouvrir le `.dmg`, glisser **BatchLabelRenamer** dans Applications. Au premier lancement, renseigner un jeton Discogs dans **Réglages** (⌘,) — à créer sur [discogs.com/settings/developers](https://www.discogs.com/settings/developers).
 
 ## Principe
@@ -18,11 +20,11 @@ Ouvrir le `.dmg`, glisser **BatchLabelRenamer** dans Applications. Au premier la
 4. **Tags** ouvre l'éditeur ID3 pré-rempli (artiste, titre, label, année, pochette).
 5. Les releases absentes du disque apparaissent dans **Manquantes** ; **+ SLSK** les ajoute à la liste de souhaits de SoulseekQt.
 
-Le label actif (nom + URL Discogs) est mémorisé : la barre **Récents** permet de passer d'un label à l'autre en un clic.
+Le label actif (nom + URL Discogs) est mémorisé : la barre **Mes labels** (ordre manuel, menu ⋯ : renommer, supprimer, monter/descendre) permet de passer d'un label à l'autre en un clic. La taille du texte se règle de 8 à 16 px dans Réglages > Interface & Apparence.
 
 ### Ajouter un label
 
-⌘N ouvre **Nouveau label** en partant du **dossier local** : le nom du label est déduit du dossier (`[RF] Royal Flush Records` → « Royal Flush Records », modifiable), la recherche Discogs démarre aussitôt et propose les correspondances avec leur logo et un lien **Voir sur Discogs ↗**. L'URL peut être saisie à la main. **Ajouter et analyser** associe le dossier au label et le scanne immédiatement.
+⌘N ouvre **Nouveau label** avec la liste des dossiers du dossier parent (ceux déjà ajoutés sont grisés ; **Changer…** choisit un autre parent, **Autre dossier…** un dossier hors liste). Un dossier ou un label déjà présent est refusé. On part du **dossier local** : le nom du label est déduit du dossier (`[RF] Royal Flush Records` → « Royal Flush Records », modifiable), la recherche Discogs démarre aussitôt et propose les correspondances avec leur logo et un lien **Voir sur Discogs ↗**. L'URL peut être saisie à la main. **Ajouter et analyser** associe le dossier au label et le scanne immédiatement.
 
 ![Nouveau label](docs/screenshots/nouveau-label.png)
 

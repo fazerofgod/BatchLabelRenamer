@@ -16,8 +16,9 @@ from .filters import MixinFilters, split_flex
 from .main_window_part5 import MixinActionsAndLifecycle
 from .missing_releases import MixinMissing
 from .soulseek_panel import MixinSoulseek
+from app.core.paths import app_version
 from app.core.persistence import pref
-from .theming import CB_H, DENSITY_PX, SP1, SP2, animate_color, mix, row_bg, set_theme, setup_theme
+from .theming import CB_H, DENSITY_PX, SP1, SP2, animate_color, apply_font_size, mix, row_bg, set_theme, setup_theme
 from .widgets import ROLE, Pill, install_wheel_guard
 
 # Optionnels (on protège pour éviter les erreurs en import)
@@ -62,7 +63,7 @@ class MainApp(
 ):
     def __init__(self) -> None:
         super().__init__()
-        self.title("BatchLabelRenamer")
+        self.title(f"BatchLabelRenamer {app_version()}".strip())
         setup_theme(self)  # polices, palette sémantique clair/sombre, styles ttk
         try:
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -81,7 +82,8 @@ class MainApp(
 
         # Mémoire utilisateur
         self.mem = self._load_mem_safe()
-        self.ROWH = DENSITY_PX.get(pref(self.mem, "density"), DENSITY_PX["standard"])  # densité : appliquée au démarrage
+        self._density_px = DENSITY_PX.get(pref(self.mem, "density"), DENSITY_PX["standard"])  # densité : appliquée au démarrage
+        apply_font_size(self, pref(self.mem, "font_size"), repaint=False)  # polices + ROWH (densité ⊕ taille du texte)
         set_theme(self, pref(self.mem, "theme"))  # apparence forcée (ou système)
 
         # Stores UI/données
@@ -136,6 +138,7 @@ class MainApp(
                 "label_thumbs": {},
                 "hidden_labels": [],
                 "prefs": {},
+                "last_label_url": "",
                 "auto_link_enabled": True,
                 "cover_prefs": {"default_source": "embedded", "dont_overwrite": True},
                 # Nouvelles maps d'association
@@ -161,6 +164,7 @@ class MainApp(
                 label_thumbs: dict = {}
                 hidden_labels: list = []
                 prefs: dict = {}
+                last_label_url: str = ""
                 auto_link_enabled: bool = True
                 cover_prefs: dict = {"default_source": "embedded", "dont_overwrite": True}
                 assoc_dir2url: dict = {}
@@ -398,7 +402,7 @@ class MainApp(
                     cb.place_forget()
                     continue
                 x, y, w, h = bbox
-                height = CB_H  # centré dans la ligne
+                height = min(h - 2, max(CB_H, tkfont.nametofont("TkTextFont").metrics("linespace") + 12))  # centré, suit « Taille du texte »
                 width = max(16, w - 2 * SP1)
                 cb.place(x=x + SP1, y=y + (h - height) // 2, width=width, height=height)
 
@@ -422,7 +426,7 @@ class MainApp(
             self.buttons: Dict[str, Pill] = {}
             self.memory: Dict[str, tuple] = {}  # iid -> (état, libellé) : survit à remove()
 
-        def ensure_button(self, iid: str, label: str = "") -> None:
+        def ensure_button(self, iid: str, label: str = "", reflow: bool = True) -> None:
             txt = label or self.label
             btn = self.buttons.get(iid)
             if not btn:
@@ -436,7 +440,8 @@ class MainApp(
                     self.set_state(iid, *self.memory[iid])
             elif btn.state_name == "rest" and btn.text != txt:
                 btn.set_look(text=txt)
-            self.reflow_now()
+            if reflow:  # en lot : l'appelant fait un seul reflow à la fin (sinon N reflows de toutes les pastilles)
+                self.reflow_now()
 
         def state(self, iid: str) -> str:
             btn = self.buttons.get(iid)
@@ -594,7 +599,8 @@ class MainApp(
             urls = getattr(self.mem, "recent_labels", []) or []
             if urls and not self.var_label_url.get() and pref(self.mem, "startup_restore"):
                 try:
-                    self.var_label_url.set(urls[0])
+                    last = getattr(self.mem, "last_label_url", "")
+                    self.var_label_url.set(last if last in urls else urls[0])
                 except Exception:
                     pass
         except Exception:

@@ -13,6 +13,7 @@ MixinCoversCore (part6)
 import hashlib
 import io
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -61,8 +62,31 @@ class MixinCoversCore:
             pass
 
     # ---------- Setters cover ----------
-    def _set_cover_from_bytes(self, iid: str, data: bytes) -> None:
-        """Applique l'image de cover (bytes) sur la ligne iid (#0)."""
+    def _render_cover(self, data: bytes, accent: tuple):
+        """Rendu PIL pur (appelable hors du thread Tk) : (vignette, vignette survolée, marge gauche, côté)."""
+        im = Image.open(io.BytesIO(data))
+        try:
+            im.draft("RGB", (256, 256))  # JPEG : décodage réduit à la source (gros fichiers locaux)
+        except Exception:  # noqa: BLE001 - format sans mode brouillon
+            pass
+        im = im.convert("RGBA")
+        side = min(im.width, im.height)
+        left = (im.width - side) // 2
+        top = (im.height - side) // 2
+        size = int(getattr(self, "COVER_SIZE", 72))
+        tile = im.crop((left, top, left + side, top + side)).resize((size, size), Image.LANCZOS)
+        left_pad, right_pad = 6, 6
+        rowh = int(getattr(self, "ROWH", 72))
+        canvas = Image.new("RGBA", (left_pad + tile.width + right_pad, rowh), (0, 0, 0, 0))
+        canvas.paste(tile, (left_pad, (rowh - tile.height) // 2), tile)
+        hover = canvas.copy()
+        y1 = (rowh - tile.height) // 2 - 1
+        ImageDraw.Draw(hover, "RGBA").rectangle([left_pad - 1, y1, left_pad + tile.width, y1 + tile.height],
+                                                outline=accent + (220,), width=2)
+        return canvas, hover, left_pad, tile.width
+
+    def _set_cover_from_bytes(self, iid: str, data: bytes, remote: bool = False, rendered=None) -> None:
+        """Applique l'image de cover (bytes) sur la ligne iid (#0) ; `rendered` = _render_cover déjà fait en thread."""
         prefs = self._get_cover_prefs()
         info = getattr(self, "folder_items", {}).get(iid) or {}
 
@@ -72,37 +96,15 @@ class MixinCoversCore:
             return
 
         try:
-            from PIL import Image as PILImage
-            im = PILImage.open(io.BytesIO(data)).convert("RGBA")
-
-            side = min(im.width, im.height)
-            left = (im.width - side) // 2
-            top = (im.height - side) // 2
-            size = int(getattr(self, "COVER_SIZE", 72))
-            im = im.crop((left, top, left + side, top + side)).resize((size, size), PILImage.LANCZOS)
-
-            tile = im
-            left_pad = 6
-            right_pad = 6
-            canvas_w = left_pad + tile.width + right_pad
-            rowh = int(getattr(self, "ROWH", 72))
-            canvas = Image.new("RGBA", (canvas_w, rowh), (0, 0, 0, 0))
-            canvas.paste(tile, (left_pad, (rowh - tile.height) // 2), tile)
-
-            hover = canvas.copy()
-            dr = ImageDraw.Draw(hover, "RGBA")
-            x1 = left_pad - 1
-            y1 = (rowh - tile.height) // 2 - 1
-            x2 = left_pad + tile.width
-            y2 = y1 + tile.height
-            dr.rectangle([x1, y1, x2, y2], outline=accent_rgb(self) + (220,), width=2)
-
+            canvas, hover, left_pad, tile_w = rendered or self._render_cover(data, accent_rgb(self))
             photo = ImageTk.PhotoImage(canvas)
             photo_h = ImageTk.PhotoImage(hover)
 
             info["cover_photos"] = {"normal": photo, "hover": photo_h}
+            info["cover_bytes"] = data  # aperçu en grand au clic sur la vignette
+            info["cover_remote"] = remote  # vignette Discogs : l'aperçu peut charger l'original
             info["hover_on"] = False
-            info["thumb_rel_rect"] = (left_pad, left_pad + tile.width)
+            info["thumb_rel_rect"] = (left_pad, left_pad + tile_w)
             info["cover_is_loader"] = False
             self.folder_items[iid] = info
 
@@ -115,6 +117,14 @@ class MixinCoversCore:
         except Exception as e:
             log.debug("[Cover] set from bytes KO: %s", e)
 
+    def _release_full_image(self, rid: int) -> Optional[bytes]:
+        """Octets de la première image Discogs de la release en pleine résolution (appel thread ; détails mis en cache)."""
+        from app.services.discogs_utils import _download_bytes, fetch_release_details
+        det = self.release_details_cache.get(rid) or fetch_release_details(rid)
+        self.release_details_cache[rid] = det
+        u = next((im.get("uri") for im in (det.get("images") or []) if isinstance(im, dict) and im.get("uri")), "")
+        return _download_bytes(u) if u else None
+
     def _set_cover_from_thumb(self, iid: str, url: str) -> None:
         if not url:
             return
@@ -125,6 +135,8 @@ class MixinCoversCore:
             log.debug("[Cover] dont_overwrite actif: skip set_cover_from_thumb (iid=%s)", iid)
             return
 
+        accent = accent_rgb(self)  # lu ici : pas d'appel Tk depuis le thread
+
         def worker():
             try:
                 data = self._cache_get(url)
@@ -134,11 +146,11 @@ class MixinCoversCore:
                         return
                     data = r.content
                     self._cache_put(url, data)
-                self.after(0, lambda: self._set_cover_from_bytes(iid, data))
+                rendered = self._render_cover(data, accent)
+                self.after(0, lambda: self._set_cover_from_bytes(iid, data, remote=True, rendered=rendered))
             except Exception as e:
                 log.debug("[Cover] thumb worker KO: %s", e)
 
-        import threading
         threading.Thread(target=worker, daemon=True).start()
 
     def _set_cover_from_local_image(self, iid: str, img_path: Path) -> None:
@@ -203,74 +215,67 @@ class MixinCoversCore:
         1) Image locale dans le dossier de la release (ou sous-dossiers)
         2) Première image Discogs de la release
         3) Première image intégrée dans les fichiers audio
+        Recherche, lecture et rendu dans un thread : seul l'affichage passe par le thread Tk.
         """
         info = getattr(self, "folder_items", {}).get(iid) or {}
-        has_real_cover = bool(info.get("cover_photos")) and not bool(info.get("cover_is_loader"))
-        if has_real_cover:
+        if bool(info.get("cover_photos")) and not bool(info.get("cover_is_loader")):
             return
+        folder = info.get("path") if isinstance(info.get("path"), Path) else None
+        rid = info.get("release_id")
+        det = getattr(self, "release_details_cache", {}).get(rid) if rid else None
+        urls = [u for u in ((im.get("uri") or im.get("resource_url") or "") for im in ((det or {}).get("images") or [])
+                            if isinstance(im, dict)) if u]
+        accent = accent_rgb(self)
 
-        def try_local() -> bool:
-            folder: Path = info.get("path") if isinstance(info.get("path"), Path) else None
+        def local() -> Optional[bytes]:
             if not folder or not folder.exists():
-                return False
-            # Fichiers classiques
+                return None
             for name in ["cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png", "front.png"]:
                 for p in folder.rglob(name):
-                    if p.exists():
-                        self._set_cover_from_local_image(iid, p)
-                        return True
-            # Autres
+                    return p.read_bytes()
             for ext in (".jpg", ".jpeg", ".png", ".webp"):
                 for p in folder.rglob(f"*{ext}"):
-                    self._set_cover_from_local_image(iid, p)
-                    return True
-            return False
+                    return p.read_bytes()
+            return None
 
-        def try_discogs() -> bool:
-            rid = getattr(self, "folder_items", {}).get(iid, {}).get("release_id")
-            det = getattr(self, "release_details_cache", {}).get(rid) if rid else None
-            if not det:
-                return False
-            try:
-                urls = [(im.get("uri") or im.get("resource_url") or "") for im in (det.get("images") or [])]
-                urls = [u for u in urls if u]
-            except Exception:
-                urls = []
-            if not urls:
-                return False
-            self._set_cover_from_thumb(iid, urls[0])
-            return True
-
-        def try_embedded() -> bool:
-            folder: Path = info.get("path") if isinstance(info.get("path"), Path) else None
+        def embedded() -> Optional[bytes]:
             if not folder or not folder.exists():
-                return False
+                return None
             for ext in (".mp3", ".flac", ".m4a", ".mp4", ".alac"):
                 for p in folder.rglob(f"*{ext}"):
                     res = self._extract_embedded_image_from_file(p)
                     if res:
-                        data, _m = res
-                        self._set_cover_from_bytes(iid, data)
-                        return True
-            return False
+                        return res[0]
+            return None
 
-        found = False
-        for fn in (try_local, try_discogs, try_embedded):
-            try:
-                if fn():
-                    found = True
-                    log.info("[Cover] Applied by fallback on iid=%s", iid)
-                    break
-            except Exception as e:
-                log.debug("[Cover] Fallback step KO: %s", e)
-        if not found:
+        def work() -> None:
+            for step in (local, "discogs", embedded):
+                try:
+                    if step == "discogs":
+                        if urls:
+                            self.after(0, lambda: self._set_cover_from_thumb(iid, urls[0]))
+                            return
+                        continue
+                    data = step()
+                    if data:
+                        rendered = self._render_cover(data, accent)
+                        self.after(0, lambda: self._set_cover_from_bytes(iid, data, rendered=rendered))
+                        return
+                except Exception as e:  # noqa: BLE001 - étape suivante
+                    log.debug("[Cover] Fallback step KO: %s", e)
+            self.after(0, placeholder)
+
+        def placeholder() -> None:
             # Aucune pochette (pour l'instant) : placeholder neutre ; cover_is_loader reste vrai
             # pour qu'une pochette arrivant plus tard (Discogs asynchrone) le remplace.
             try:
-                self._cover_placeholder_img = getattr(self, "_cover_placeholder_img", None) or self._make_cover_placeholder()
-                self.tree.item(iid, image=self._cover_placeholder_img)
+                if self.tree.exists(iid) and (self.folder_items.get(iid) or {}).get("cover_is_loader", True):
+                    self._cover_placeholder_img = getattr(self, "_cover_placeholder_img", None) or self._make_cover_placeholder()
+                    self.tree.item(iid, image=self._cover_placeholder_img)
             except Exception as e:
                 log.debug("[Cover] Placeholder KO: %s", e)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _cover_placeholder_pil(self) -> Image.Image:
         """Carré arrondi (rayon 8) fond `selection` + note ♪ en `accent_text` (palette courante)."""

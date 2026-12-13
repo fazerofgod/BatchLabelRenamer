@@ -14,6 +14,8 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
+from app.core.persistence import coerce_font_size
+
 # Espacements (grille de 4 px)
 SP1, SP2, SP3, SP4, SP5, SP6 = 4, 8, 12, 16, 20, 24
 PAD = SP5  # padding des conteneurs / modales
@@ -21,6 +23,10 @@ PAD = SP5  # padding des conteneurs / modales
 # Tailles de police (échelle compacte : la hiérarchie passe par la graisse, la couleur et l'espace)
 SIZE_TITLE, SIZE_SECTION, SIZE_BODY, SIZE_META, SIZE_NUM, SIZE_HEADER, SIZE_SYMBOL = 14, 13, 13, 12, 12, 11, 20
 SIZE_WINDOW_TITLE = 20  # titre de fenêtre (semi-gras)
+FONT_FLOOR = 7  # plancher des plus petites polices (meta, en-têtes) quand « Taille du texte » est au minimum
+FONT_ATTRS = {"font_title": SIZE_TITLE, "font_section": SIZE_SECTION, "font_button": SIZE_BODY, "font_body": SIZE_BODY,
+              "font_meta": SIZE_META, "font_num": SIZE_NUM, "font_symbol": SIZE_SYMBOL, "font_heading": SIZE_HEADER,
+              "font_window_title": SIZE_WINDOW_TITLE}
 
 # Dimensions (px)
 ROW_HEIGHT = 48  # lignes de la liste (standard)
@@ -51,6 +57,44 @@ TOKENS = {
              "ok_bg": "#064E3B", "ok_fg": "#A7F3D0", "neutral_bg": "#27272A", "neutral_fg": "#A1A1AA",
              "warn_bg": "#451A03", "warn_fg": "#FCD34D", "err_bg": "#450A0A", "err_fg": "#FCA5A5"},
 }
+
+
+def font_delta(size) -> int:
+    """Écart au corps par défaut (SIZE_BODY) pour une taille du texte (entier 8-16, ancienne valeur texte ou invalide : défaut)."""
+    return (coerce_font_size(size) or SIZE_BODY) - SIZE_BODY
+
+
+def font_sizes(size) -> dict:
+    """{attribut de police de l'app: taille en px} pour une taille du texte ; chaque taille suit l'écart, plancher FONT_FLOOR."""
+    d = font_delta(size)
+    return {k: max(FONT_FLOOR, v + d) for k, v in FONT_ATTRS.items()}
+
+
+def row_height(density_px: int, linespace: int) -> int:
+    """Hauteur de ligne du Treeview : la densité, jamais moins que la police + une marge (SP4)."""
+    return max(int(density_px), int(linespace) + SP4)
+
+
+def apply_font_size(root: tk.Tk, choice: int, repaint: bool = True) -> None:
+    """Applique « Taille du texte » en direct : polices nommées (configure(size)), polices Tk par défaut, hauteur de
+    ligne (densité de lancement `root._density_px` + police), largeur des pastilles statiques, puis repeint
+    (apply_palette émet <<PaletteChanged>> : Pill, LabelPicker, barre latérale, filtres s'y abonnent)."""
+    for attr, size in font_sizes(choice).items():
+        getattr(root, attr).configure(size=size)
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
+        try:
+            tkfont.nametofont(name).configure(size=SIZE_BODY + font_delta(choice))
+        except tk.TclError:
+            pass
+    root.ROWH = row_height(getattr(root, "_density_px", ROW_HEIGHT), root.font_body.metrics("linespace"))
+    for w in list(root.__dict__.get("_static_pills", ())):
+        try:
+            if hasattr(w, "_natural_width"):  # Pill : largeur mesurée avec font_button
+                w.configure(width=w._natural_width(w.text))
+        except tk.TclError:
+            pass
+    if repaint:
+        apply_palette(root)
 
 
 def sys_color(root: tk.Misc, name: str, fallback: str) -> str:

@@ -516,10 +516,11 @@ class MixinDataAndLoading:
             self.on_load_label()
 
     def _remember_recent(self, url: str) -> None:
-        """Thread Tk : mémorise l'URL (décodée, en tête, dédoublonnée, max 20) une fois le label chargé."""
+        """Thread Tk : ajoute l'URL (décodée, dédoublonnée) en fin de « Mes labels » si absente — l'ordre manuel est conservé."""
         try:
             from app.core.persistence import forget_label, normalize_recents, save_memory
-            self.mem.recent_labels = normalize_recents(getattr(self.mem, "recent_labels", []), new=url)
+            self.mem.recent_labels = normalize_recents([*(getattr(self.mem, "recent_labels", []) or []), url])
+            self.mem.last_label_url = (normalize_recents([url]) or [""])[0]  # même forme que recent_labels
             forget_label(self.mem, url)  # label rechargé : n'est plus masqué
             save_memory(self.mem)
             self._refresh_recent_labels_combobox()
@@ -589,7 +590,11 @@ class MixinDataAndLoading:
                     return
 
                 for idx, d in enumerate(subdirs):
-                    self.after(0, lambda d=d, i=idx: self._insert_folder_row(d, i))
+                    try:  # tags MP3 lus ici (I/O disque) : le thread Tk ne fait que l'insertion
+                        m = self._proposal_from_mp3_tags(d)
+                    except Exception:
+                        m = None
+                    self.after(0, lambda d=d, i=idx, m=m: self._insert_folder_row(d, i, m))
                     loader.update_progress(int((idx + 1) * 100 / max(1, total)), f"{idx+1}/{total} dossiers scannés…")
 
                 # Statut
@@ -687,7 +692,7 @@ class MixinDataAndLoading:
             log.debug("_remember_cat_label_mapping KO: %s", e)
 
     # ---------- Insertion ligne dossier ----------
-    def _insert_folder_row(self, folder: Path, idx: int) -> None:
+    def _insert_folder_row(self, folder: Path, idx: int, mp3_prop: Optional[str] = None) -> None:
         try:
             tag = "even" if (idx % 2 == 0) else "odd"
             iid = self.tree.insert("", "end", text=folder.name, values=("…", "Renommer", "Tags"), tags=(tag,))
@@ -737,11 +742,6 @@ class MixinDataAndLoading:
         except Exception:
             heur_folder = [folder.name]
 
-        try:
-            mp3_prop = self._proposal_from_mp3_tags(folder)
-        except Exception:
-            mp3_prop = None
-
         base_values = self._dedup(heur_folder + ([mp3_prop] if mp3_prop else []))
         chosen = heur_folder[0] if heur_folder else (mp3_prop or folder.name)
         self.folder_items[iid]["folder_props"] = base_values
@@ -781,10 +781,10 @@ class MixinDataAndLoading:
         if folder_iid in self.missing_items:
             self._populate_missing(folder_iid)
             return
-        try:
-            for c in list(self.tree.get_children(folder_iid)):
+        try:  # la ligne d'attente reste jusqu'aux pistes (apply_ui la supprime) : la release s'ouvre et garde son chevron
+            for c in self.tree.get_children(folder_iid):
                 if (self.tree.item(c, "text") or "") == "__placeholder__":
-                    self.tree.delete(c)
+                    self.tree.item(c, text="Chargement des pistes…")
         except Exception:
             pass
 
@@ -794,11 +794,9 @@ class MixinDataAndLoading:
             det = self.release_details_cache.get(rid)
             if not det:  # release appariée par catno/titre sans détails encore : tracklist Discogs à la demande
                 def fetch() -> None:
-                    try:
-                        with self._discogs_sem:
-                            d = self.release_details_cache.get(rid) or fetch_release_details(rid)
-                            self.release_details_cache[rid] = d
-                            time.sleep(0.1)
+                    try:  # clic de l'utilisateur : hors de la file _discogs_sem (le limiteur de discogs_utils suffit)
+                        d = self.release_details_cache.get(rid) or fetch_release_details(rid)
+                        self.release_details_cache[rid] = d
                     except Exception as e:  # noqa: BLE001
                         log.debug("Tracklist Discogs KO: %s", e)
                         d = None
@@ -1073,6 +1071,8 @@ class MixinDataAndLoading:
                                                  tags=self._child_tags(iid, missing=True))
                         self.item_is_folder[child] = False
                         self.missing_tracks[child] = {"title": title, "artist": artist_det}
+                        if hasattr(self, "slsk"):
+                            self.slsk.ensure_button(child, "+ SLSK")  # piste absente : ajout Soulseek à l'unité
 
                 for idx, f in enumerate(files):
                     flush(matched.get(str(f), -1))
@@ -1095,6 +1095,8 @@ class MixinDataAndLoading:
                     if hasattr(self, "slsk"):
                         self.slsk.ensure_button(child, "+ SLSK")
                 flush(float("inf"))
+                if hasattr(self, "_refresh_slsk_status"):
+                    self._refresh_slsk_status(self.tree.get_children(iid))  # « ✓ Soulseek » des pistes déjà en Wishlist
                 if iid in getattr(self, "_pending_open", ()):
                     self._pending_open.discard(iid)
                     self.tree.item(iid, open=True)

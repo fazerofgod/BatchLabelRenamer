@@ -225,6 +225,13 @@ def fetch_label_info(label_id: int) -> Dict[str, str]:
     return {"name": js.get("name", "") or "", "image": image or ""}
 
 
+def label_image_full(label_id: int) -> str:
+    """URL de l'image du label en pleine résolution (primary de préférence), "" si aucune."""
+    js = _get_with_retry(f"{BASE_API}/labels/{label_id}").json() or {}
+    imgs = sorted((i for i in (js.get("images") or []) if isinstance(i, dict)), key=lambda i: i.get("type") != "primary")
+    return next((i.get("uri") for i in imgs if i.get("uri")), "")
+
+
 def fetch_label_name(label_id: int) -> str:
     return fetch_label_info(label_id)["name"]
 
